@@ -1,0 +1,22 @@
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest commits from upstream repo
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'dreamhunter2333/cloudflare_temp_email' && github.event.repository.fork }}
+    permissions:
+      contents: write
+
+    steps:
+      - name: Sync upstream changes
+        if: ${{ env.UPSTREAM_REPOSITORY != '' }}
+        run: gh repo sync "$GITHUB_REPOSITORY" --source "$UPSTREAM_REPOSITORY" --branch main
+        env:
+          UPSTREAM_REPOSITORY: ${{ vars.UPSTREAM_REPOSITORY }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}

@@ -1,0 +1,8 @@
+name = "10minuteremail"
+pages_build_output_dir = "../frontend/dist"
+compatibility_date = "2024-05-13"
+
+[[services]]
+binding = "BACKEND"
+service = "10minuteremail"
+environment = "production"

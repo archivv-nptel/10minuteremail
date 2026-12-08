@@ -1,0 +1,5 @@
+services:
+  smtp_proxy_server:
+    extends:
+      file: docker-compose.local.yml
+      service: smtp_proxy_server

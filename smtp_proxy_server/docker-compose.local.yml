@@ -1,0 +1,15 @@
+services:
+  smtp_proxy_server:
+    image: 10minuteremail-smtp-proxy:local
+    build:
+      context: .
+      dockerfile: dockerfile
+    ports:
+      - "127.0.0.1:8025:8025"
+      - "127.0.0.1:11143:11143"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      proxy_url: "${REMAIL_PROXY_URL:-http://host.docker.internal:8787}"
+    volumes:
+      - ./data:/app/data

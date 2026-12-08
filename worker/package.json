@@ -1,0 +1,43 @@
+{
+  "name": "10minuteremail",
+  "version": "1.16.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "lint": "eslint src",
+    "deploy": "wrangler deploy --minify",
+    "start": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir dist --minify",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261203.1",
+    "@eslint/js": "9.39.1",
+    "@types/node": "^25.9.12",
+    "eslint": "9.39.1",
+    "globals": "^16.5.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "wrangler": "^4.171.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1185.0",
+    "@aws-sdk/s3-request-presigner": "3.1185.0",
+    "@simplewebauthn/server": "^13.3.3",
+    "hono": "^4.13.23",
+    "jsonpath-plus": "^10.4.0",
+    "mimetext": "^3.0.28",
+    "postal-mime": "^4.2.1",
+    "resend": "^6.42.0",
+    "telegraf": "4.16.3",
+    "worker-mailer": "^1.3.1"
+  },
+  "pnpm": {
+    "patchedDependencies": {
+      "@aws-sdk/xml-builder@3.972.44": "patches/@aws-sdk__xml-builder@3.972.44.patch",
+      "telegraf@4.16.3": "patches/telegraf@4.16.3.patch"
+    }
+  },
+  "packageManager": "pnpm@10.10.0+sha512.d615db246fe70f25dcfea6d8d73dee782ce23e2245e3c4f6f888249fb568149318637dca73c2c5c8ef2a4ca0d5657fb9567188bfab47f566d1ee6ce987815c39"
+}
