@@ -1,0 +1,247 @@
+import { Buffer } from 'node:buffer';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  PROD_AUTH_ERROR_CODES,
+  sha256Hex,
+  signProdAuthToken,
+} from '../../auth/prod_auth_guard.ts';
+import {
+  computeHmacSha256Hex,
+  MimeSmimeParserRepository,
+} from './rust_wasm_mime_smime_parser_adapter.ts';
+import { R25_F02_ROUTE_BASE } from './rust_wasm_mime_smime_parser_schema.ts';
+import { createMimeSmimeParserApp } from './rust_wasm_mime_smime_parser_service.ts';
+
+const AUTH_SECRET = 'r25-f02-test-auth-signing-secret-key-2026';
+const SEAL_SECRET = 'r25-f02-test-seal-secret-key-2026';
+
+const SAMPLE_MULTIPART_MIME = [
+  'From: Billing <billing@example.com>',
+  'Subject: Quarterly Receipt',
+  'MIME-Version: 1.0',
+  'Content-Type: multipart/mixed; boundary="bnd_r25_f02"',
+  '',
+  '--bnd_r25_f02',
+  'Content-Type: text/plain; charset="utf-8"',
+  'Content-Transfer-Encoding: quoted-printable',
+  '',
+  'Hello=20World! Receipt attached.',
+  '--bnd_r25_f02',
+  'Content-Type: application/pdf; name="receipt.pdf"',
+  'Content-Disposition: attachment; filename="receipt.pdf"',
+  'Content-Transfer-Encoding: base64',
+  '',
+  Buffer.from('%PDF-1.4 sample receipt', 'utf8').toString('base64'),
+  '--bnd_r25_f02--',
+].join('\r\n');
+
+describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)', () => {
+  it('parses multipart MIME, verifies HMAC-SHA256 S/MIME seal, replays idempotency key, and enforces optimistic updates', async () => {
+    const repo = new MimeSmimeParserRepository({ sealSecret: SEAL_SECRET });
+    const app = createMimeSmimeParserApp({
+      repository: repo,
+      authConfig: { signingSecret: AUTH_SECRET },
+    });
+
+    const editorToken = await signProdAuthToken(
+      { actorId: 'ed-1', tenantId: 'tenant-a', roles: ['editor'] },
+      AUTH_SECRET,
+    );
+    const adminToken = await signProdAuthToken(
+      { actorId: 'adm-1', tenantId: 'tenant-a', roles: ['admin'] },
+      AUTH_SECRET,
+    );
+
+    const contentSha = await sha256Hex(SAMPLE_MULTIPART_MIME);
+    const validSmimeHmac = await computeHmacSha256Hex(
+      SEAL_SECRET,
+      `tenant-a:${contentSha}`,
+    );
+
+    const createRes = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${editorToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-mime-001',
+        rawMime: SAMPLE_MULTIPART_MIME,
+        smimeDetachedHmacHex: validSmimeHmac,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.ok, true);
+    assert.equal(created.replayed, false);
+    assert.equal(created.job.partCount, 2);
+    assert.equal(created.job.attachmentCount, 1);
+    assert.equal(created.job.smime.signed, true);
+    assert.equal(created.job.smime.verified, true);
+    assert.equal(created.job.version, 1);
+    assert.match(created.job.auditChecksum, /^[a-f0-9]{64}$/);
+
+    // Idempotency replay returns 200 with same job ID
+    const replayRes = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${editorToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-mime-001',
+        rawMime: SAMPLE_MULTIPART_MIME,
+      }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayed = await replayRes.json();
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.job.id, created.job.id);
+
+    // Optimistic update with matching expectedVersion=1 succeeds (version -> 2)
+    const updateRes = await app.request(
+      `${R25_F02_ROUTE_BASE}/jobs/${created.job.id}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${editorToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1, status: 'archived' }),
+      },
+    );
+    assert.equal(updateRes.status, 200);
+    const updated = await updateRes.json();
+    assert.equal(updated.job.version, 2);
+    assert.equal(updated.job.status, 'archived');
+
+    // Negative: stale expectedVersion=1 returns 409 CONFLICT
+    const staleRes = await app.request(
+      `${R25_F02_ROUTE_BASE}/jobs/${created.job.id}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${editorToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1, status: 'quarantined' }),
+      },
+    );
+    assert.equal(staleRes.status, 409);
+
+    // Admin cascading delete removes job without decrementing immutable usage
+    const delRes = await app.request(
+      `${R25_F02_ROUTE_BASE}/jobs/${created.job.id}`,
+      {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.equal(delBody.usage.totalParsedMessages, 1);
+
+    // Non-resurrection check: job is gone
+    const listRes = await app.request(`${R25_F02_ROUTE_BASE}/jobs`, {
+      headers: { authorization: `Bearer ${editorToken}` },
+    });
+    assert.equal((await listRes.json()).jobs.length, 0);
+  });
+
+  it('enforces fail-closed auth (401/403), tamper detection, and per-tenant degraded-mode isolation', async () => {
+    const repo = new MimeSmimeParserRepository({ sealSecret: SEAL_SECRET });
+    const app = createMimeSmimeParserApp({
+      repository: repo,
+      authConfig: { signingSecret: AUTH_SECRET },
+    });
+
+    // 401 on spoofed-only headers
+    const spoofRes = await app.request(`${R25_F02_ROUTE_BASE}/jobs`, {
+      headers: {
+        'x-tenant-id': 'tenant-a',
+        'x-actor-roles': 'owner',
+      },
+    });
+    assert.equal(spoofRes.status, 401);
+    assert.equal(spoofRes.headers.get('cache-control'), 'no-store');
+    assert.equal(
+      (await spoofRes.json()).error.code,
+      PROD_AUTH_ERROR_CODES.UNAUTHENTICATED,
+    );
+
+    // 403 on viewer write downgrade
+    const viewerToken = await signProdAuthToken(
+      { actorId: 'v1', tenantId: 'tenant-a', roles: ['viewer'] },
+      AUTH_SECRET,
+    );
+    const viewerWrite = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${viewerToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-viewer-blocked',
+        rawMime: SAMPLE_MULTIPART_MIME,
+      }),
+    });
+    assert.equal(viewerWrite.status, 403);
+    assert.equal(
+      (await viewerWrite.json()).error.code,
+      PROD_AUTH_ERROR_CODES.FORBIDDEN_ROLE,
+    );
+
+    // 403 on cross-tenant x-tenant-id mismatch
+    const editorA = await signProdAuthToken(
+      { actorId: 'ed-a', tenantId: 'tenant-a', roles: ['editor'] },
+      AUTH_SECRET,
+    );
+    const mismatchRes = await app.request(`${R25_F02_ROUTE_BASE}/jobs`, {
+      headers: {
+        authorization: `Bearer ${editorA}`,
+        'x-tenant-id': 'tenant-b',
+      },
+    });
+    assert.equal(mismatchRes.status, 403);
+    assert.equal(
+      (await mismatchRes.json()).error.code,
+      PROD_AUTH_ERROR_CODES.TENANT_HEADER_MISMATCH,
+    );
+
+    // Tampered S/MIME signature is detected (verified=false)
+    const tamperRes = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${editorA}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        idempotencyKey: 'idem-tamper-01',
+        rawMime: SAMPLE_MULTIPART_MIME,
+        smimeDetachedHmacHex: '0'.repeat(64),
+      }),
+    });
+    assert.equal(tamperRes.status, 201);
+    assert.equal((await tamperRes.json()).job.smime.verified, false);
+
+    // Per-tenant degraded isolation: degrading tenant-a MUST NOT affect tenant-b
+    repo.setTenantDegraded('tenant-a', true);
+    const editorB = await signProdAuthToken(
+      { actorId: 'ed-b', tenantId: 'tenant-b', roles: ['viewer'] },
+      AUTH_SECRET,
+    );
+    const healthA = await (
+      await app.request(`${R25_F02_ROUTE_BASE}/health`, {
+        headers: { authorization: `Bearer ${editorA}` },
+      })
+    ).json();
+    const healthB = await (
+      await app.request(`${R25_F02_ROUTE_BASE}/health`, {
+        headers: { authorization: `Bearer ${editorB}` },
+      })
+    ).json();
+    assert.equal(healthA.status, 'degraded');
+    assert.equal(healthB.status, 'healthy');
+  });
+});
