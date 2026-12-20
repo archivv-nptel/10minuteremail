@@ -1,0 +1,408 @@
+/**
+ * Layer 3 Fail-Closed Hono API Service
+ * Feature R25-F01: Multi-Domain Inbound/Outbound Router
+ */
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import {
+  requireAuthenticatedPrincipal,
+  type ProdAuthConfig,
+} from '../../auth/prod_auth_guard.ts';
+import {
+  ConflictError,
+  MultiDomainRouterRepository,
+  NotFoundError,
+} from './multi_domain_router_adapter.ts';
+import {
+  R25_F01_CLOUDEVENT_TYPE,
+  R25_F01_FEATURE_ID,
+  R25_F01_ROUTE_BASE,
+  isPlainObject,
+  validateCreateRouteInput,
+  validateUpdateRouteInput,
+} from './multi_domain_router_schema.ts';
+
+export interface MultiDomainRouterServiceOptions {
+  repository?: MultiDomainRouterRepository;
+  authConfig?: ProdAuthConfig;
+  checkpointSigningKey?: string;
+}
+
+interface WorkerBindings {
+  DB?: D1Database;
+  PROD_AUTH_SIGNING_SECRET?: string;
+  JWT_SECRET?: string;
+  R25_F01_CHECKPOINT_SECRET?: string;
+}
+
+function resolveRepository(
+  c: Context,
+  explicitRepo: MultiDomainRouterRepository | undefined,
+  fallbackRepo: MultiDomainRouterRepository,
+  checkpointSigningKey?: string,
+): MultiDomainRouterRepository {
+  if (explicitRepo) {
+    return explicitRepo;
+  }
+  const env = (c.env ?? {}) as WorkerBindings;
+  if (env.DB) {
+    return new MultiDomainRouterRepository({
+      db: env.DB,
+      checkpointSigningKey:
+        checkpointSigningKey ?? env.R25_F01_CHECKPOINT_SECRET,
+    });
+  }
+  return fallbackRepo;
+}
+
+export function createMultiDomainRouterApp(
+  options: MultiDomainRouterServiceOptions = {},
+): Hono {
+  const app = new Hono();
+  const defaultRepository =
+    options.repository ??
+    new MultiDomainRouterRepository({
+      checkpointSigningKey: options.checkpointSigningKey,
+    });
+
+  // GET /health (viewer) — per-tenant health & server-measured latency
+  app.get(`${R25_F01_ROUTE_BASE}/health`, async (c) => {
+    const requestedTenantId = c.req.query('tenantId') ?? null;
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'viewer',
+      requestedTenantId,
+      config: options.authConfig,
+    });
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    const repo = resolveRepository(
+      c,
+      options.repository,
+      defaultRepository,
+      options.checkpointSigningKey,
+    );
+    const health = await repo.checkTenantHealth(auth.principal.tenantId);
+
+    return c.json(
+      {
+        ok: true,
+        featureId: R25_F01_FEATURE_ID,
+        eventType: R25_F01_CLOUDEVENT_TYPE,
+        tenantId: health.tenantId,
+        status: health.status,
+        storageMode: health.storageMode,
+        serverLatencyMs: health.serverLatencyMs,
+      },
+      200,
+    );
+  });
+
+  // GET /routes (viewer) — lists tenant routes + immutable usage
+  app.get(`${R25_F01_ROUTE_BASE}/routes`, async (c) => {
+    const requestedTenantId = c.req.query('tenantId') ?? null;
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'viewer',
+      requestedTenantId,
+      config: options.authConfig,
+    });
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    const repo = resolveRepository(
+      c,
+      options.repository,
+      defaultRepository,
+      options.checkpointSigningKey,
+    );
+    const result = await repo.listRoutes(auth.principal.tenantId);
+
+    return c.json(
+      {
+        ok: true,
+        featureId: R25_F01_FEATURE_ID,
+        eventType: R25_F01_CLOUDEVENT_TYPE,
+        tenantId: auth.principal.tenantId,
+        status: result.status,
+        storageMode: result.storageMode,
+        routes: result.routes,
+        usageCount: result.usage.totalDispatches,
+        usage: result.usage,
+        serverLatencyMs: result.serverLatencyMs,
+      },
+      200,
+    );
+  });
+
+  // POST /routes (editor) — validates acyclic DAG + idempotency key
+  app.post(`${R25_F01_ROUTE_BASE}/routes`, async (c) => {
+    let rawBody: unknown = undefined;
+    let parseFailed = false;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      parseFailed = true;
+    }
+
+    const bodyTenantId =
+      isPlainObject(rawBody) && typeof rawBody.tenantId === 'string'
+        ? rawBody.tenantId
+        : null;
+    const requestedTenantId = bodyTenantId ?? c.req.query('tenantId') ?? null;
+
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'editor',
+      requestedTenantId,
+      config: options.authConfig,
+    });
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    if (parseFailed) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'INVALID_JSON',
+            message: 'Request body must be valid JSON.',
+          },
+        },
+        400,
+      );
+    }
+
+    const headerIdempotencyKey = c.req.header('idempotency-key') ?? null;
+    const validation = validateCreateRouteInput(rawBody, headerIdempotencyKey);
+    if (!validation.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: validation.code,
+            message: validation.message,
+          },
+        },
+        400,
+      );
+    }
+
+    const repo = resolveRepository(
+      c,
+      options.repository,
+      defaultRepository,
+      options.checkpointSigningKey,
+    );
+    const created = await repo.createRoute(
+      auth.principal.tenantId,
+      validation.value,
+    );
+
+    return c.json(
+      {
+        ok: true,
+        featureId: R25_F01_FEATURE_ID,
+        eventType: R25_F01_CLOUDEVENT_TYPE,
+        idempotentReplay: created.idempotentReplay,
+        route: created.route,
+        usageCount: created.usage.totalDispatches,
+        usage: created.usage,
+        storageMode: created.storageMode,
+        serverLatencyMs: created.serverLatencyMs,
+      },
+      created.idempotentReplay ? 200 : 201,
+    );
+  });
+
+  // PUT /routes/:id (editor) — optimistic locking via expectedVersion
+  app.put(`${R25_F01_ROUTE_BASE}/routes/:id`, async (c) => {
+    let rawBody: unknown = undefined;
+    let parseFailed = false;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      parseFailed = true;
+    }
+
+    const bodyTenantId =
+      isPlainObject(rawBody) && typeof rawBody.tenantId === 'string'
+        ? rawBody.tenantId
+        : null;
+    const requestedTenantId = bodyTenantId ?? c.req.query('tenantId') ?? null;
+
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'editor',
+      requestedTenantId,
+      config: options.authConfig,
+    });
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    if (parseFailed) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'INVALID_JSON',
+            message: 'Request body must be valid JSON.',
+          },
+        },
+        400,
+      );
+    }
+
+    const routeId = c.req.param('id')?.trim() ?? '';
+    if (routeId.length === 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'INVALID_ROUTE_ID',
+            message: 'Route id parameter is required.',
+          },
+        },
+        400,
+      );
+    }
+
+    const validation = validateUpdateRouteInput(rawBody);
+    if (!validation.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: validation.code,
+            message: validation.message,
+          },
+        },
+        400,
+      );
+    }
+
+    const repo = resolveRepository(
+      c,
+      options.repository,
+      defaultRepository,
+      options.checkpointSigningKey,
+    );
+
+    try {
+      const updated = await repo.updateRoute(
+        auth.principal.tenantId,
+        routeId,
+        validation.value,
+      );
+      return c.json(
+        {
+          ok: true,
+          featureId: R25_F01_FEATURE_ID,
+          eventType: R25_F01_CLOUDEVENT_TYPE,
+          route: updated.route,
+          storageMode: updated.storageMode,
+          serverLatencyMs: updated.serverLatencyMs,
+        },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: err.code,
+              message: err.message,
+            },
+          },
+          409,
+        );
+      }
+      if (err instanceof NotFoundError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: err.code,
+              message: err.message,
+            },
+          },
+          404,
+        );
+      }
+      throw err;
+    }
+  });
+
+  // DELETE /routes/:id (admin) — cascading delete, immutable usage preserved
+  app.delete(`${R25_F01_ROUTE_BASE}/routes/:id`, async (c) => {
+    const requestedTenantId = c.req.query('tenantId') ?? null;
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'admin',
+      requestedTenantId,
+      config: options.authConfig,
+    });
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    const routeId = c.req.param('id')?.trim() ?? '';
+    if (routeId.length === 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'INVALID_ROUTE_ID',
+            message: 'Route id parameter is required.',
+          },
+        },
+        400,
+      );
+    }
+
+    const repo = resolveRepository(
+      c,
+      options.repository,
+      defaultRepository,
+      options.checkpointSigningKey,
+    );
+
+    try {
+      const removed = await repo.deleteRoute(auth.principal.tenantId, routeId);
+      return c.json(
+        {
+          ok: true,
+          featureId: R25_F01_FEATURE_ID,
+          eventType: R25_F01_CLOUDEVENT_TYPE,
+          deleted: removed.deleted,
+          routeId: removed.routeId,
+          usageCount: removed.usage.totalDispatches,
+          usage: removed.usage,
+          storageMode: removed.storageMode,
+          serverLatencyMs: removed.serverLatencyMs,
+        },
+        200,
+      );
+    } catch (err) {
+      if (err instanceof NotFoundError) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: err.code,
+              message: err.message,
+            },
+          },
+          404,
+        );
+      }
+      throw err;
+    }
+  });
+
+  return app;
+}
+
+export const multiDomainRouterApi = createMultiDomainRouterApp();
+export default multiDomainRouterApi;
