@@ -29,6 +29,13 @@ function unavailable(c: Context): Response {
 export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Hono {
   const app = new Hono();
   const repo = options.repository;
+  app.onError((error, c) => {
+    c.header('Cache-Control', 'no-store');
+    if (error instanceof VaultDomainError) {
+      return c.json({ ok: false, error: { code: error.code, message: error.message } }, error.status);
+    }
+    return c.json({ ok: false, error: { code: 'VAULT_INTERNAL_ERROR' } }, 500);
+  });
 
   app.use(`${R25_F04_ROUTE_BASE}/*`, async (c, next) => {
     await next();

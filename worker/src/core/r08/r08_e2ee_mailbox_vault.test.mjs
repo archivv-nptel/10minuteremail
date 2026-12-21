@@ -283,3 +283,50 @@ it('does not acknowledge or cache new seals when configured D1 fails to write', 
   assert.equal((await replay.json()).replayed, true);
   assert.equal(repo.getUsage('fixture').totalSealedItems, 1);
 });
+
+it('does not fall back to cached vault entries or acknowledge failed rotation and deletion', async () => {
+  const sqlite = createSqliteD1Database();
+  sqlite.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
+  let blocked = null;
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      if (blocked === 'write' && /^\s*(UPDATE|DELETE)/.test(sql)) {
+        stmt.run = async () => ({ success: false, meta: { changes: 0 } });
+      }
+      if (blocked === 'read' && /^\s*SELECT/.test(sql)) {
+        stmt.first = stmt.all = async () => { throw new Error('fixture unavailable'); };
+      }
+      return stmt;
+    },
+  };
+  const repo = new E2eeMailboxVaultRepository({
+    db, masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+    sealSecret: 'independent-test-seal-secret-32-bytes-min',
+  });
+  const app = createE2eeMailboxVaultApp({ repository: repo, authConfig: { signingSecret: AUTH_SECRET } });
+  const token = await signProdAuthToken({ actorId: 'fixture-admin', tenantId: 'fixture', roles: ['admin'] }, AUTH_SECRET);
+  const send = (method, suffix, body) => app.request(`${R25_F04_ROUTE_BASE}${suffix}`, {
+    method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const created = await send('POST', '/seal', {
+    idempotencyKey: 'rotation-storage-fixture', mailboxId: 'fixture', keyId: 'k-1', plaintext: 'Synthetic test.',
+  });
+  assert.equal(created.status, 201);
+  const { entry: { id } } = await created.json();
+  const endpoint = `/entries/${id}`;
+  const rotation = { newKeyId: 'k-2', expectedVersion: 1 };
+  blocked = 'write';
+  assert.equal((await send('PUT', endpoint + '/rotate', rotation)).status, 503);
+  const failedDelete = await send('DELETE', endpoint);
+  assert.equal(failedDelete.status, 503);
+  assert.equal(failedDelete.headers.get('cache-control'), 'no-store');
+  blocked = 'read';
+  assert.equal((await send('GET', '/entries')).status, 503);
+  blocked = null;
+  assert.equal((await repo.getEntry('fixture', id)).version, 1);
+  assert.equal((await send('PUT', endpoint + '/rotate', rotation)).status, 200);
+  assert.equal((await send('DELETE', endpoint)).status, 200);
+  assert.equal((await send('DELETE', endpoint)).status, 404);
+});

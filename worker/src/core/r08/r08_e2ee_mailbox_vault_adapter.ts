@@ -302,9 +302,7 @@ export class E2eeMailboxVaultRepository {
 
   private async listEntriesFromD1(tenantId: string): Promise<VaultEntryRecord[]> {
     const started = performance.now();
-    if (!this.db || this.degradedTenants.has(tenantId)) {
-      return this.listEntriesFromMemory(tenantId);
-    }
+    if (!this.db || this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
     try {
       const res = await this.db
         .prepare(
@@ -316,14 +314,14 @@ export class E2eeMailboxVaultRepository {
         )
         .bind(tenantId)
         .all<D1VaultEntryRow>();
+      if (!res.success || !res.results) throw unavailableVaultStorage();
       const latency = Number((performance.now() - started).toFixed(3));
       return (res.results ?? []).map((row) => ({
         ...hydrateEntryFromD1Row(row),
         serverLatencyMs: latency,
       }));
     } catch {
-      this.degradedTenants.add(tenantId);
-      return this.listEntriesFromMemory(tenantId);
+      throw unavailableVaultStorage();
     }
   }
 
@@ -334,9 +332,7 @@ export class E2eeMailboxVaultRepository {
 
   private async getEntryFromD1(tenantId: string, id: string): Promise<VaultEntryRecord | null> {
     const started = performance.now();
-    if (!this.db || this.degradedTenants.has(tenantId)) {
-      return this.getEntryFromMemory(tenantId, id);
-    }
+    if (!this.db || this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
     try {
       const row = await this.db
         .prepare(
@@ -354,8 +350,7 @@ export class E2eeMailboxVaultRepository {
         serverLatencyMs: Number((performance.now() - started).toFixed(3)),
       };
     } catch {
-      this.degradedTenants.add(tenantId);
-      return this.getEntryFromMemory(tenantId, id);
+      throw unavailableVaultStorage();
     }
   }
 
@@ -420,7 +415,7 @@ export class E2eeMailboxVaultRepository {
       }
     }
 
-    const existingId = this.idempotencyIndex.get(idemKey);
+    const existingId = this.db ? undefined : this.idempotencyIndex.get(idemKey);
     if (existingId) {
       const existing = this.entriesByCompositeKey.get(
         this.compositeKey(tenantId, existingId),
@@ -500,7 +495,7 @@ export class E2eeMailboxVaultRepository {
 
   async unsealPlaintext(tenantId: string, id: string): Promise<string> {
     let entry: VaultEntryRecord | null = null;
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
       entry = await this.getEntryFromD1(tenantId, id);
     } else {
       entry = this.getEntryFromMemory(tenantId, id);
@@ -512,14 +507,14 @@ export class E2eeMailboxVaultRepository {
   }
 
   listEntries(tenantId: string): Promise<VaultEntryRecord[]> | VaultEntryRecord[] {
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
       return this.listEntriesFromD1(tenantId);
     }
     return this.listEntriesFromMemory(tenantId);
   }
 
   getEntry(tenantId: string, id: string): Promise<VaultEntryRecord | null> | VaultEntryRecord | null {
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
       return this.getEntryFromD1(tenantId, id);
     }
     return this.getEntryFromMemory(tenantId, id);
@@ -534,7 +529,7 @@ export class E2eeMailboxVaultRepository {
     const key = this.compositeKey(tenantId, id);
 
     let existing: VaultEntryRecord | null = null;
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
       existing = await this.getEntryFromD1(tenantId, id);
     } else {
       existing = this.getEntryFromMemory(tenantId, id);
@@ -588,7 +583,7 @@ export class E2eeMailboxVaultRepository {
       serverLatencyMs: Number((performance.now() - started).toFixed(3)),
     };
 
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
       try {
         const res = await this.db
           .prepare(
@@ -610,20 +605,22 @@ export class E2eeMailboxVaultRepository {
             input.expectedVersion,
           )
           .run();
-        if ((res.meta?.changes ?? 0) === 0) {
+        if (!res.success || typeof res.meta?.changes !== 'number') throw unavailableVaultStorage();
+        if (res.meta.changes === 0) {
           throw new VaultDomainError(
             'OWN18_VERSION_CONFLICT',
             `Optimistic lock conflict while rotating vault entry "${id}".`,
             409,
           );
         }
+        if (res.meta.changes !== 1) throw unavailableVaultStorage();
         this.entriesByCompositeKey.set(key, updated);
         return updated;
       } catch (err) {
         if (err instanceof VaultDomainError) {
           throw err;
         }
-        this.degradedTenants.add(tenantId);
+        throw unavailableVaultStorage();
       }
     }
 
@@ -636,19 +633,21 @@ export class E2eeMailboxVaultRepository {
     const existing = this.entriesByCompositeKey.get(key);
 
     // Immutable usage accounting: DELETE never decrements totalSealedItems
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
+      if (this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
       try {
         const delRes = await this.db
           .prepare('DELETE FROM prod_r25_f04_vault_entries WHERE tenant_id = ?1 AND id = ?2')
           .bind(tenantId, id)
           .run();
+        if (!delRes.success || ![0, 1].includes(delRes.meta?.changes)) throw unavailableVaultStorage();
         if (existing) {
           this.entriesByCompositeKey.delete(key);
           this.idempotencyIndex.delete(`${tenantId}::${existing.idempotencyKey}`);
         }
-        return (delRes.meta?.changes ?? 0) > 0 || Boolean(existing);
+        return delRes.meta.changes === 1;
       } catch {
-        this.degradedTenants.add(tenantId);
+        throw unavailableVaultStorage();
       }
     }
 
