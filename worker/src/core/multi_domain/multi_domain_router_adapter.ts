@@ -369,11 +369,10 @@ export class MultiDomainRouterRepository {
         this.degradedTenants.add(tenantId);
       }
     }
-    const degraded = this.degradedTenants.has(tenantId);
     const storageMode = this.getStorageMode(tenantId);
     return {
       tenantId,
-      status: degraded ? 'degraded' : 'healthy',
+      status: storageMode === 'd1' ? 'healthy' : 'degraded',
       storageMode,
       serverLatencyMs: measureLatencyMs(startMs),
     };

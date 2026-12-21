@@ -311,7 +311,8 @@ describe('R25-F01 Multi-Domain Inbound/Outbound Router — Positive Flows', () =
     });
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
-    assert.equal(health.status, 'healthy');
+    assert.equal(health.status, 'degraded');
+    assert.equal(health.storageMode, 'local_fallback');
     assert.equal(health.tenantId, 'tenant-beta');
     assert.ok(health.serverLatencyMs >= 0);
 
