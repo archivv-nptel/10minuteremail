@@ -9,6 +9,7 @@ import {
   type ProdAuthConfig,
 } from '../../auth/prod_auth_guard.ts';
 import {
+  hasExtractionAuditSecret,
   OtpInvoiceExtractionRepository,
   type OtpInvoiceExtractionRepositoryOptions,
 } from './r38_otp_invoice_extraction_adapter.ts';
@@ -29,7 +30,7 @@ export interface OtpInvoiceExtractionAppOptions {
 function jsonNoStore(
   c: Context,
   body: Record<string, unknown>,
-  status: 200 | 201 | 400 | 404 | 409 = 200,
+  status: 200 | 201 | 400 | 404 | 409 | 503 = 200,
 ): Response {
   c.header('cache-control', 'no-store');
   return c.json(body, status);
@@ -58,12 +59,21 @@ function extractBodyTenantId(body: unknown): string | undefined {
   return undefined;
 }
 
+function unavailable(c: Context): Response {
+  return jsonNoStore(c, {
+    ok: false,
+    error: { code: 'EXTRACTION_UNAVAILABLE', message: 'Extraction is not configured.' },
+  }, 503);
+}
+
 export function createOtpInvoiceExtractionApp(
   options: OtpInvoiceExtractionAppOptions = {},
 ): Hono {
   const repo =
     options.repository ??
-    new OtpInvoiceExtractionRepository(options.repositoryOptions);
+    (options.repositoryOptions && hasExtractionAuditSecret(options.repositoryOptions.auditSecret)
+      ? new OtpInvoiceExtractionRepository(options.repositoryOptions)
+      : null);
   const app = new Hono();
 
   app.get(`${R25_F03_ROUTE_BASE}/health`, async (c) => {
@@ -75,6 +85,7 @@ export function createOtpInvoiceExtractionApp(
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repo) return unavailable(c);
 
     const health = await repo.getHealth(auth.principal.tenantId);
     return jsonNoStore(c, {
@@ -97,6 +108,7 @@ export function createOtpInvoiceExtractionApp(
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repo) return unavailable(c);
 
     const mailboxId = c.req.query('mailboxId')?.trim() || undefined;
     const listed = await repo.listExtractions(
@@ -128,6 +140,7 @@ export function createOtpInvoiceExtractionApp(
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repo) return unavailable(c);
 
     if (!parsed.ok) {
       return jsonNoStore(
@@ -196,6 +209,7 @@ export function createOtpInvoiceExtractionApp(
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repo) return unavailable(c);
 
     if (!parsed.ok) {
       return jsonNoStore(
@@ -290,6 +304,7 @@ export function createOtpInvoiceExtractionApp(
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repo) return unavailable(c);
 
     const extractionId = c.req.param('id').trim();
     if (extractionId.length === 0) {

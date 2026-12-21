@@ -98,7 +98,7 @@ export interface RepositoryHealthResult {
 
 export interface OtpInvoiceExtractionRepositoryOptions {
   db?: D1Database;
-  auditSecret?: string;
+  auditSecret: string;
   nowIso?: () => string;
 }
 
@@ -124,8 +124,14 @@ interface D1UsageRow {
   updated_at: string;
 }
 
-const DEFAULT_AUDIT_SECRET =
-  '10minuteremail-r25-f03-otp-invoice-hmac-sha256-v1-secret';
+export function hasExtractionAuditSecret(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 32 && value.trim() === value;
+}
+
+function requireExtractionAuditSecret(value: unknown): string {
+  if (!hasExtractionAuditSecret(value)) throw new Error('R25_F03_AUDIT_SECRET_UNAVAILABLE');
+  return value;
+}
 
 const OTP_STRONG_KEYWORDS = [
   'otp',
@@ -193,7 +199,7 @@ function bytesToHex(bytes: Uint8Array): string {
 async function importAuditHmacKey(secret: string): Promise<CryptoKey> {
   return await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(requireExtractionAuditSecret(secret)),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify'],
@@ -257,7 +263,7 @@ export async function computeAuditSealHmacSha256(
     confidence: number;
     version: number;
   },
-  secret: string = DEFAULT_AUDIT_SECRET,
+  secret: string,
 ): Promise<string> {
   const key = await importAuditHmacKey(secret);
   const sig = await crypto.subtle.sign(
@@ -284,7 +290,7 @@ export async function verifyAuditSealHmacSha256(
     | 'version'
     | 'auditChecksum'
   >,
-  secret: string = DEFAULT_AUDIT_SECRET,
+  secret: string,
 ): Promise<boolean> {
   if (!record.auditChecksum || record.auditChecksum.length !== 64) {
     return false;
@@ -600,9 +606,9 @@ export class OtpInvoiceExtractionRepository {
   // Monotonic per-tenant Lamport clock
   private readonly lamportByTenant = new Map<string, number>();
 
-  constructor(options: OtpInvoiceExtractionRepositoryOptions = {}) {
+  constructor(options: OtpInvoiceExtractionRepositoryOptions) {
+    this.auditSecret = requireExtractionAuditSecret(options?.auditSecret);
     this.db = options.db;
-    this.auditSecret = options.auditSecret ?? DEFAULT_AUDIT_SECRET;
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
   }
 

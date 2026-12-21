@@ -538,3 +538,38 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Negative & Security Su
     assert.equal(health.totalExtractions, 1);
   });
 });
+
+test('fails closed without an explicitly configured extraction audit key', async () => {
+  assert.throws(() => new OtpInvoiceExtractionRepository(), /AUDIT_SECRET_UNAVAILABLE/);
+  const url = `${R25_F03_ROUTE_BASE}/extractions`;
+  const headers = await authHeaders('tenant-fixture', ['editor'], 'fixture', {
+    'idempotency-key': 'invoice-config-test',
+  });
+  const invoice = { mailboxId: 'invoice-fixture', subject: 'Invoice INV-023', bodyText: 'Total Due: USD 25.00' };
+  for (const auditSecret of [undefined, 'short', ' '.repeat(32)]) {
+    const app = createOtpInvoiceExtractionApp({
+      repositoryOptions: { auditSecret },
+      authConfig: { signingSecret: TEST_SIGNING_SECRET },
+    });
+    const noAuth = await app.request(url);
+    assert.equal(noAuth.status, 401);
+    for (const response of [
+      await app.request(`${R25_F03_ROUTE_BASE}/health`, { headers }),
+      await app.request(url, { method: 'POST', headers, body: JSON.stringify(invoice) }),
+    ]) {
+      assert.equal(response.status, 503);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal((await response.json()).error.code, 'EXTRACTION_UNAVAILABLE');
+    }
+  }
+  const configured = createOtpInvoiceExtractionApp({
+    repositoryOptions: { auditSecret: TEST_AUDIT_SECRET },
+    authConfig: { signingSecret: TEST_SIGNING_SECRET },
+  });
+  const response = await configured.request(url, { method: 'POST', headers, body: JSON.stringify(invoice) });
+  assert.equal(response.status, 201);
+  const { extraction } = await response.json();
+  assert.equal(extraction.invoiceNumber, 'INV-023');
+  assert.equal(await verifyAuditSealHmacSha256(extraction, TEST_AUDIT_SECRET), true);
+  await assert.rejects(verifyAuditSealHmacSha256(extraction), /AUDIT_SECRET_UNAVAILABLE/);
+});
