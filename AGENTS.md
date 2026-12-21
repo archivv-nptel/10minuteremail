@@ -108,3 +108,12 @@ After completing any feature, bug fix, or improvement, **always check**:
 
 - Worker settings in `worker/wrangler.toml` (see `wrangler.toml.template` for bindings).
 - Frontend uses `VITE_*` env vars. Don't commit secrets.
+
+## 4-Layer Production Standard & Verification Gate
+
+All changes MUST satisfy `docs/engineering/verification.md` and pass `scripts/ci/verify-pr-evidence.mjs`:
+- **Layer 1 (Persistence)**: Normalized D1 SQL migrations in `db/` appended to `db/schema.sql` with composite `(tenant_id, ...)` indexes and `version` columns.
+- **Layer 2 (Domain & Crypto)**: Real WebCrypto (`HMAC-SHA256`, `AES-256-GCM`, constant-time verification), per-tenant degraded-mode isolation, optimistic locking (`409 Conflict`), server-measured latency, and cascading deletes. Zero FNV-1a/MD5 placeholders.
+- **Layer 3 (Fail-Closed Auth & RBAC)**: All API routes MUST use `worker/src/auth/prod_auth_guard.ts`. Never trust raw `x-tenant-id`, `x-actor-id`, `x-actor-roles`, or `x-actor-permissions` headers.
+- **Layer 4 (Accessible UI & Tests)**: Vue 3 TypeScript components under `frontend/src/components/prod/` with loading/empty/error/active states + positive and negative regression tests (0 failures, 0 skips).
+- **Master Tracker Rule**: Always use `Part of #1 (R25-FXX)` or `Part of #2 (R25-FXX)` — never `Closes #1`/`Fixes #1`/`Closes #2`/`Fixes #2`.

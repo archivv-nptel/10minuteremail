@@ -14,6 +14,8 @@ import {
 
 const { jwt, preferredLocale } = useGlobalState()
 
+const prodControlPlaneLoader = () => import('../views/ProdControlPlane.vue')
+
 const router = createRouter({
     history: createWebHistory(),
     routes: [
@@ -46,6 +48,56 @@ const router = createRouter({
             path: '/telegram_mail',
             alias: '/:lang/telegram_mail',
             component: () => import('../views/telegram/Mail.vue')
+        },
+        {
+            path: '/prod-suite',
+            alias: '/:lang/prod-suite',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'domains' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        // R25-F38 Standalone Web Application routes
+        {
+            path: '/inbox',
+            alias: '/:lang/inbox',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'standaloneWeb' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        {
+            path: '/aliases',
+            alias: '/:lang/aliases',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'brandedEmails' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        {
+            path: '/domains',
+            alias: '/:lang/domains',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'domains' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        {
+            path: '/rules',
+            alias: '/:lang/rules',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'domains' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        {
+            path: '/deliverability',
+            alias: '/:lang/deliverability',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'dnsAuth' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
+        },
+        {
+            path: '/qa-pools',
+            alias: '/:lang/qa-pools',
+            component: prodControlPlaneLoader,
+            meta: { initialTab: 'ciQualitySuite' },
+            props: (route) => ({ initialTab: route.meta.initialTab }),
         },
         {
             name: 'not-found',

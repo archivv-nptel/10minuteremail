@@ -1,0 +1,123 @@
+name: 10minuteremail Verification Gate
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-gate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: 10minuteremail Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Run PR Evidence Validator unit tests
+        run: node --test scripts/ci/verify-pr-evidence.test.mjs
+
+      - name: Validate D1 SQLite schema DDL
+        run: |
+          python3 -c "import sqlite3, pathlib; sqlite3.connect(':memory:').executescript(pathlib.Path('db/schema.sql').read_text()); print('db/schema.sql VALID')"
+
+      - name: Validate PR body and git diff (non-draft PRs)
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s\n' "$PR_BODY" > /tmp/pr-body.md
+          git diff "${BASE_SHA}...${HEAD_SHA}" > /tmp/pr.diff
+          node scripts/ci/verify-pr-evidence.mjs --pr-body /tmp/pr-body.md --diff /tmp/pr.diff
+
+  verification-gate:
+    name: 10minuteremail Verification Gate
+    needs: [policy]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Enforce Policy Job Success
+        if: needs.policy.result != 'success'
+        run: |
+          echo "10minuteremail Policy job did not succeed (result=${{ needs.policy.result }})."
+          exit 1
+
+      - name: Harden Runner
+        uses: step-security/harden-runner@cb605e52c26070c328afc4562f0b4ada7618a84e # v2.10.4
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+        with:
+          package_json_file: worker/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Worker install, typecheck, lint, build & full JSON test report
+        working-directory: worker
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm lint
+          cp wrangler.toml.template wrangler.toml
+          pnpm build
+          rm -rf wrangler.toml dist
+          TEST_FILES=$(find src -name '*.test.mjs' | sort)
+          node --experimental-strip-types ../scripts/ci/run-node-tests-json.mjs /tmp/worker-test-report.json $TEST_FILES
+
+      - name: Frontend install, strict typecheck, build & JSON Vitest report
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          rm -rf dist
+          pnpm exec vitest run --reporter=json --outputFile=/tmp/frontend-test-report.json
+
+      - name: Verify JSON test reports fail-closed
+        run: |
+          node scripts/ci/verify-pr-evidence.mjs \
+            --test-report /tmp/worker-test-report.json \
+            --test-report /tmp/frontend-test-report.json
