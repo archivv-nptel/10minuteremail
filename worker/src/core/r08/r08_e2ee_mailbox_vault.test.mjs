@@ -240,6 +240,7 @@ it('awaits persisted listing from a fresh repository and keeps it tenant-scoped'
     assert.equal(response.status, 200);
     const result = await response.json();
     assert.deepEqual(result.entries.map(row => row.id), tenantId === 'tenant-a' ? [entry.id] : []);
+    assert.equal(result.usage.totalSealedItems, tenantId === 'tenant-a' ? 1 : 0);
     assert.doesNotMatch(JSON.stringify(result), /synthetic listing test/);
   }
 });
@@ -247,16 +248,9 @@ it('awaits persisted listing from a fresh repository and keeps it tenant-scoped'
 it('does not acknowledge or cache new seals when configured D1 fails to write', async () => {
   const sqlite = createSqliteD1Database();
   sqlite.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
-  let rejectWrites = true;
-  const db = {
-    prepare(sql) {
-      const stmt = sqlite.prepare(sql);
-      if (rejectWrites && sql.includes('INSERT INTO prod_r25_f04_vault_entries')) {
-        stmt.run = async () => ({ success: false, meta: { changes: 0 } });
-      }
-      return stmt;
-    },
-  };
+  sqlite.exec(`CREATE TRIGGER fail_vault_meter BEFORE INSERT ON prod_r25_f04_usage
+    BEGIN SELECT RAISE(ABORT, 'synthetic metering failure'); END;`);
+  const db = sqlite;
   const repo = new E2eeMailboxVaultRepository({
     db,
     masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
@@ -272,16 +266,16 @@ it('does not acknowledge or cache new seals when configured D1 fails to write', 
   const failed = await send();
   assert.equal(failed.status, 503);
   assert.equal((await failed.json()).error.code, 'VAULT_STORAGE_UNAVAILABLE');
-  assert.equal(repo.getUsage('fixture').totalSealedItems, 0);
+  assert.equal((await repo.getUsage('fixture')).totalSealedItems, 0);
   assert.deepEqual(await repo.listEntries('fixture'), []);
-  rejectWrites = false;
+  sqlite.exec('DROP TRIGGER fail_vault_meter');
   const stored = await send();
   assert.equal(stored.status, 201);
   assert.equal((await stored.json()).replayed, false);
   const replay = await send();
   assert.equal(replay.status, 200);
   assert.equal((await replay.json()).replayed, true);
-  assert.equal(repo.getUsage('fixture').totalSealedItems, 1);
+  assert.equal((await repo.getUsage('fixture')).totalSealedItems, 1);
 });
 
 it('does not fall back to cached vault entries or acknowledge failed rotation and deletion', async () => {
@@ -289,6 +283,7 @@ it('does not fall back to cached vault entries or acknowledge failed rotation an
   sqlite.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
   let blocked = null;
   const db = {
+    batch: (statements) => sqlite.batch(statements),
     prepare(sql) {
       const stmt = sqlite.prepare(sql);
       if (blocked === 'write' && /^\s*(UPDATE|DELETE)/.test(sql)) {

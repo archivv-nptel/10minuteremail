@@ -77,7 +77,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       ok: true,
       featureId: R25_F04_FEATURE_ID,
       entries,
-      usage: repo.getUsage(auth.principal.tenantId),
+      usage: await repo.getUsage(auth.principal.tenantId),
       degraded: repo.isTenantDegraded(auth.principal.tenantId),
     });
   });
@@ -203,6 +203,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
     if (!auth.ok) return auth.response;
     if (!repo) return unavailable(c);
 
+    const usage = await repo.getUsage(auth.principal.tenantId);
     const deleted = await repo.deleteEntryCascading(
       auth.principal.tenantId,
       c.req.param('id'),
@@ -216,7 +217,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
     return c.json({
       ok: true,
       deletedId: c.req.param('id'),
-      usage: repo.getUsage(auth.principal.tenantId),
+      usage,
     });
   });
 

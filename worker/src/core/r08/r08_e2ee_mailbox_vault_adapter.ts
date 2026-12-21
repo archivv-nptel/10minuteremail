@@ -212,6 +212,7 @@ export class E2eeMailboxVaultRepository {
       await this.db.prepare(
         'SELECT id FROM prod_r25_f04_vault_entries WHERE tenant_id = ? LIMIT 1',
       ).bind(tenantId).first();
+      await this.db.prepare('SELECT total_sealed_items FROM prod_r25_f04_usage WHERE tenant_id = ?').bind(tenantId).first();
       return 'd1';
     } catch {
       return 'local_fallback';
@@ -230,7 +231,22 @@ export class E2eeMailboxVaultRepository {
     }
   }
 
-  getUsage(tenantId: string): VaultUsageRecord {
+  async getUsage(tenantId: string): Promise<VaultUsageRecord> {
+    if (this.db) {
+      if (this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
+      try {
+        const row = await this.db.prepare(
+          'SELECT total_sealed_items, updated_at FROM prod_r25_f04_usage WHERE tenant_id = ?',
+        ).bind(tenantId).first<{ total_sealed_items: number; updated_at: string }>();
+        return {
+          tenantId,
+          totalSealedItems: row?.total_sealed_items ?? 0,
+          updatedAt: row?.updated_at ?? this.nowFn().toISOString(),
+        };
+      } catch {
+        throw unavailableVaultStorage();
+      }
+    }
     const existing = this.usageByTenant.get(tenantId);
     if (existing) return { ...existing };
     return {
@@ -253,20 +269,13 @@ export class E2eeMailboxVaultRepository {
     if (!this.db) return;
     if (this.degradedTenants.has(entry.tenantId)) throw unavailableVaultStorage();
     try {
-      const persisted = await this.db
+      const persist = this.db
         .prepare(
           `INSERT INTO prod_r25_f04_vault_entries
            (id, tenant_id, idempotency_key, mailbox_id, key_id, iv_b64, ciphertext_b64,
             aad_sha256, status, version, audit_checksum, created_at, updated_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-           ON CONFLICT(tenant_id, id) DO UPDATE SET
-             key_id = excluded.key_id,
-             iv_b64 = excluded.iv_b64,
-             ciphertext_b64 = excluded.ciphertext_b64,
-             status = excluded.status,
-             version = excluded.version,
-             audit_checksum = excluded.audit_checksum,
-             updated_at = excluded.updated_at`,
+`,
         )
         .bind(
           entry.id,
@@ -282,9 +291,16 @@ export class E2eeMailboxVaultRepository {
           entry.auditChecksum,
           entry.createdAt,
           entry.updatedAt,
-        )
-        .run();
-      if (!persisted.success || persisted.meta.changes !== 1) throw unavailableVaultStorage();
+        );
+      const count = this.db.prepare(
+        `INSERT INTO prod_r25_f04_usage (tenant_id, total_sealed_items, updated_at)
+         VALUES (?, 1, ?) ON CONFLICT(tenant_id) DO UPDATE SET
+         total_sealed_items = total_sealed_items + 1, updated_at = excluded.updated_at`,
+      ).bind(entry.tenantId, entry.updatedAt);
+      const results = await this.db.batch([persist, count]);
+      if (results.length !== 2 || results.some(row => !row.success || row.meta.changes !== 1)) {
+        throw unavailableVaultStorage();
+      }
     } catch {
       throw unavailableVaultStorage();
     }
@@ -488,7 +504,7 @@ export class E2eeMailboxVaultRepository {
     await this.persistToD1(entry);
     this.entriesByCompositeKey.set(this.compositeKey(tenantId, id), entry);
     this.idempotencyIndex.set(idemKey, id);
-    this.incrementUsage(tenantId, nowIso);
+    if (!this.db) this.incrementUsage(tenantId, nowIso);
 
     return { entry, replayed: false };
   }

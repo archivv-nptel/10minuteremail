@@ -6,6 +6,22 @@ export function createSqliteD1Database() {
     exec(sql) {
       sqlite.exec(sql);
     },
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) {
+          const result = await statement.run();
+          if (!result.success) throw new Error('fixture batch failed');
+          results.push(result);
+        }
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       return {
         _params: [],
