@@ -450,9 +450,10 @@ export class MultiDomainRouterRepository {
     const nowIso = this.nowFn().toISOString();
     const idemKey = compositeIdempotencyKey(tenantId, input.idempotencyKey);
 
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    const db = this.db;
+    if (db && !this.degradedTenants.has(tenantId)) {
       try {
-        const existingRow = await this.db
+        const existingRow = await db
           .prepare(
             'SELECT id, tenant_id, idempotency_key, domain, direction, target_pool, dag_rules_json, status, version, audit_checksum, created_at, updated_at FROM prod_r25_f01_domain_routes WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1',
           )
@@ -461,7 +462,7 @@ export class MultiDomainRouterRepository {
 
         if (existingRow) {
           const existingRoute = await this.hydrateRecordFromD1(existingRow);
-          const usageRow = await this.db
+          const usageRow = await db
             .prepare(
               'SELECT tenant_id, total_dispatches, updated_at FROM prod_r25_f01_route_usage WHERE tenant_id = ?',
             )
@@ -502,7 +503,7 @@ export class MultiDomainRouterRepository {
         );
         const dagRulesJson = canonicalJson(input.dagRules);
 
-        await this.db
+        const createStatement = db
           .prepare(
             'INSERT INTO prod_r25_f01_domain_routes (id, tenant_id, idempotency_key, domain, direction, target_pool, dag_rules_json, status, version, audit_checksum, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)',
           )
@@ -518,8 +519,7 @@ export class MultiDomainRouterRepository {
             auditChecksum,
             nowIso,
             nowIso,
-          )
-          .run();
+          );
 
         const childRules = this.buildChildRules(
           tenantId,
@@ -527,8 +527,8 @@ export class MultiDomainRouterRepository {
           input.dagRules,
           nowIso,
         );
-        for (const rule of childRules) {
-          await this.db
+        const ruleStatements = childRules.map((rule) =>
+          db
             .prepare(
               'INSERT INTO prod_r25_f01_route_rules (id, tenant_id, route_id, from_node_id, to_node_id, condition_expr, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             )
@@ -541,18 +541,18 @@ export class MultiDomainRouterRepository {
               rule.conditionExpr,
               rule.priority,
               rule.createdAt,
-            )
-            .run();
-        }
+            ),
+        );
 
-        await this.db
+        const usageStatement = db
           .prepare(
             'INSERT INTO prod_r25_f01_route_usage (tenant_id, total_dispatches, updated_at) VALUES (?, 1, ?) ON CONFLICT(tenant_id) DO UPDATE SET total_dispatches = total_dispatches + 1, updated_at = excluded.updated_at',
           )
-          .bind(tenantId, nowIso)
-          .run();
+          .bind(tenantId, nowIso);
 
-        const usageRow = await this.db
+        await db.batch([createStatement, ...ruleStatements, usageStatement]);
+
+        const usageRow = await db
           .prepare(
             'SELECT tenant_id, total_dispatches, updated_at FROM prod_r25_f01_route_usage WHERE tenant_id = ?',
           )

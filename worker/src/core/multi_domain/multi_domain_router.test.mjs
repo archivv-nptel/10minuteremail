@@ -4,6 +4,8 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
 import { signProdAuthToken } from '../../auth/prod_auth_guard.ts';
 import {
   R25_F01_FEATURE_ID,
@@ -46,6 +48,23 @@ const CYCLIC_DAG = {
   ],
 };
 
+function withSqliteBatch(db) {
+  return Object.assign(db, {
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  });
+}
+
 function makeAuthConfig() {
   return { signingSecret: TEST_AUTH_SECRET };
 }
@@ -73,6 +92,11 @@ function createFaultInjectableD1(failingTenants = new Set()) {
   }
 
   return {
+    async batch(statements) {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
     prepare(sql) {
       let bound = [];
       return {
@@ -169,6 +193,30 @@ function createFaultInjectableD1(failingTenants = new Set()) {
 }
 
 describe('R25-F01 Multi-Domain Inbound/Outbound Router — Positive Flows', () => {
+  it('rolls back durable route creation when a child rule write fails', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f01-multi-domain-router.sql', import.meta.url), 'utf8'));
+    db.exec(`CREATE TRIGGER reject_bad_rule BEFORE INSERT ON prod_r25_f01_route_rules
+      WHEN NEW.tenant_id = 'tenant-bad' BEGIN SELECT RAISE(ABORT, 'rule rejected'); END;`);
+    const repo = new MultiDomainRouterRepository({ db, checkpointSigningKey: TEST_CHECKPOINT_SECRET });
+    const app = createMultiDomainRouterApp({ repository: repo, authConfig: makeAuthConfig() });
+    const create = async (tenant) => app.request(`${R25_F01_ROUTE_BASE}/routes`, {
+      method: 'POST',
+      headers: { authorization: await bearerHeader('editor', tenant, ['editor']), 'content-type': 'application/json', 'idempotency-key': 'atomic-route' },
+      body: JSON.stringify({ domain: 'example.test', direction: 'inbound', targetPool: 'pool-a', dagRules: VALID_DAG }),
+    });
+    const bad = await create('tenant-bad');
+    assert.equal(bad.status, 201);
+    assert.equal((await bad.json()).storageMode, 'local_fallback');
+    for (const table of ['prod_r25_f01_domain_routes', 'prod_r25_f01_route_rules', 'prod_r25_f01_route_usage']) {
+      assert.equal(await db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = ?`).bind('tenant-bad').first('count'), 0);
+    }
+    const good = await create('tenant-good');
+    assert.equal(good.status, 201);
+    assert.equal((await good.json()).storageMode, 'd1');
+    assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f01_route_rules WHERE tenant_id = ?').bind('tenant-good').first('count'), 2);
+  });
+
   it('validates acyclic DAG with Kahn topological sort', () => {
     const res = validateDagAcyclic(VALID_DAG.nodes, VALID_DAG.edges);
     assert.equal(res.ok, true);
