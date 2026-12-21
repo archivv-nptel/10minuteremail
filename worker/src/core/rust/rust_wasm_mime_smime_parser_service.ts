@@ -56,8 +56,8 @@ export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Ho
     return c.json({
       ok: true,
       featureId: R25_F02_FEATURE_ID,
-      jobs: repo.listJobs(auth.principal.tenantId),
-      usage: repo.getUsage(auth.principal.tenantId),
+      jobs: await repo.listJobs(auth.principal.tenantId),
+      usage: await repo.readUsage(auth.principal.tenantId),
       degraded: repo.isTenantDegraded(auth.principal.tenantId),
     });
   });
@@ -187,7 +187,7 @@ export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Ho
     return c.json({
       ok: true,
       deletedId: c.req.param('id'),
-      usage: repo.getUsage(auth.principal.tenantId),
+      usage: await repo.readUsage(auth.principal.tenantId),
     });
   });
 

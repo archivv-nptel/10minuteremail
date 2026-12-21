@@ -74,13 +74,50 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
     const bad = await create('tenant-bad');
     assert.equal(bad.status, 201);
     assert.equal(repo.isTenantDegraded('tenant-bad'), true);
-    for (const table of ['prod_r25_f02_mime_jobs', 'prod_r25_f02_mime_parts']) {
+    for (const table of ['prod_r25_f02_mime_jobs', 'prod_r25_f02_mime_parts', 'prod_r25_f02_usage']) {
       assert.equal(await db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = ?`).bind('tenant-bad').first('count'), 0);
     }
     const good = await create('tenant-good');
     assert.equal(good.status, 201);
     assert.equal(repo.isTenantDegraded('tenant-good'), false);
     assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f02_mime_parts WHERE tenant_id = ?').bind('tenant-good').first('count'), 2);
+  });
+
+  it('lists durable jobs and immutable usage from a fresh API instance', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+    const makeRepo = () => new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
+    const makeApp = () => createMimeSmimeParserApp({ repository: makeRepo(), authConfig: { signingSecret: AUTH_SECRET } });
+    const token = async (tenantId) => signProdAuthToken({ actorId: 'admin', tenantId, roles: ['admin'] }, AUTH_SECRET);
+    const tenant = 'tenant-durable';
+    const authorization = `Bearer ${await token(tenant)}`;
+    const response = await makeApp().request(`${R25_F02_ROUTE_BASE}/parse`, {
+      method: 'POST', headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ idempotencyKey: 'durable-usage', rawMime: SAMPLE_MULTIPART_MIME }),
+    });
+    assert.equal(response.status, 201);
+    const { job } = await response.json();
+    const list = async (auth) => {
+      const result = await makeApp().request(`${R25_F02_ROUTE_BASE}/jobs`, { headers: { authorization: auth } });
+      assert.equal(result.status, 200);
+      return result.json();
+    };
+    const listed = await list(authorization);
+    assert.deepEqual(listed.jobs.map(({ id }) => id), [job.id]);
+    assert.equal(listed.usage.totalParsedMessages, 1);
+    assert.equal(listed.usage.totalBytesProcessed, Buffer.byteLength(SAMPLE_MULTIPART_MIME));
+    const unrelated = await list(`Bearer ${await token('tenant-unrelated')}`);
+    assert.deepEqual(unrelated.jobs, []);
+    assert.equal(unrelated.usage.totalParsedMessages, 0);
+    const del = () => makeApp().request(`${R25_F02_ROUTE_BASE}/jobs/${job.id}`, { method: 'DELETE', headers: { authorization } });
+    db.exec("CREATE TRIGGER reject_delete BEFORE DELETE ON prod_r25_f02_mime_jobs BEGIN SELECT RAISE(ABORT, 'delete rejected'); END;");
+    assert.notEqual((await del()).status, 200);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f02_mime_parts WHERE job_id = ?').bind(job.id).first('count'), 2);
+    db.exec('DROP TRIGGER reject_delete');
+    assert.equal((await del()).status, 200);
+    const after = await list(authorization);
+    assert.deepEqual(after.jobs, []);
+    assert.equal(after.usage.totalParsedMessages, 1);
   });
 
   it('reports healthy D1 only when the tenant storage query succeeds', async () => {

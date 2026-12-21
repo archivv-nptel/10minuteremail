@@ -318,6 +318,29 @@ export class MimeSmimeParserRepository {
     };
   }
 
+  async readUsage(tenantId: string): Promise<MimeUsageRecord> {
+    if (this.db && !this.degradedTenants.has(tenantId)) {
+      try {
+        const row = await this.db.prepare(
+          'SELECT total_parsed_messages, total_bytes_processed, updated_at FROM prod_r25_f02_usage WHERE tenant_id = ?',
+        ).bind(tenantId).first<{
+          total_parsed_messages: number;
+          total_bytes_processed: number;
+          updated_at: string;
+        }>();
+        return {
+          tenantId,
+          totalParsedMessages: row?.total_parsed_messages ?? 0,
+          totalBytesProcessed: row?.total_bytes_processed ?? 0,
+          updatedAt: row?.updated_at ?? this.nowFn().toISOString(),
+        };
+      } catch {
+        this.degradedTenants.add(tenantId);
+      }
+    }
+    return this.getUsage(tenantId);
+  }
+
   private incrementUsage(tenantId: string, byteLen: number, nowIso: string): void {
     const prev = this.usageByTenant.get(tenantId);
     const next: MimeUsageRecord = {
@@ -332,7 +355,7 @@ export class MimeSmimeParserRepository {
   private async persistJobToD1(
     job: MimeParseJobRecord,
     tenantId: string,
-    insertParts: boolean,
+    byteLength: number,
   ): Promise<void> {
     if (!this.db || this.degradedTenants.has(tenantId)) return;
     try {
@@ -371,27 +394,33 @@ export class MimeSmimeParserRepository {
         );
 
       const partStatements = [];
-      if (insertParts) {
-        for (const part of job.parts) {
-          partStatements.push(this.db
-            .prepare(
-              `INSERT INTO prod_r25_f02_mime_parts
-               (job_id, tenant_id, part_index, content_type, filename, byte_size, sha256_hex)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-               ON CONFLICT(tenant_id, job_id, part_index) DO NOTHING`,
-            )
-            .bind(
-              job.id,
-              job.tenantId,
-              part.partIndex,
-              part.contentType,
-              part.filename,
-              part.byteSize,
-              part.sha256Hex,
-            ));
-        }
+      for (const part of job.parts) {
+        partStatements.push(this.db
+          .prepare(
+            `INSERT INTO prod_r25_f02_mime_parts
+             (job_id, tenant_id, part_index, content_type, filename, byte_size, sha256_hex)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(tenant_id, job_id, part_index) DO NOTHING`,
+          )
+          .bind(
+            job.id,
+            job.tenantId,
+            part.partIndex,
+            part.contentType,
+            part.filename,
+            part.byteSize,
+            part.sha256Hex,
+          ));
       }
-      await this.db.batch([jobStatement, ...partStatements]);
+      const usageStatement = this.db.prepare(
+        `INSERT INTO prod_r25_f02_usage (tenant_id, total_parsed_messages, total_bytes_processed, updated_at)
+         VALUES (?1, 1, ?2, ?3)
+         ON CONFLICT(tenant_id) DO UPDATE SET
+           total_parsed_messages = total_parsed_messages + 1,
+           total_bytes_processed = total_bytes_processed + excluded.total_bytes_processed,
+           updated_at = excluded.updated_at`,
+      ).bind(tenantId, byteLength, job.createdAt);
+      await this.db.batch([jobStatement, ...partStatements, usageStatement]);
     } catch {
       // Isolate degraded fallback strictly to the failing tenant
       this.degradedTenants.add(tenantId);
@@ -614,7 +643,7 @@ export class MimeSmimeParserRepository {
     this.jobsByCompositeKey.set(this.compositeKey(tenantId, id), job);
     this.idempotencyIndex.set(idemKey, id);
     this.incrementUsage(tenantId, rawBytes, nowIso);
-    await this.persistJobToD1(job, tenantId, true);
+    await this.persistJobToD1(job, tenantId, rawBytes);
 
     return { job, replayed: false };
   }
@@ -791,20 +820,18 @@ export class MimeSmimeParserRepository {
     // NOTE: Immutable usage accounting — DELETE NEVER decrements usageByTenant!
     if (this.db && !this.degradedTenants.has(tenantId)) {
       try {
-        await this.db
-          .prepare('DELETE FROM prod_r25_f02_mime_parts WHERE tenant_id = ?1 AND job_id = ?2')
-          .bind(tenantId, id)
-          .run();
-        const delRes = await this.db
-          .prepare('DELETE FROM prod_r25_f02_mime_jobs WHERE tenant_id = ?1 AND id = ?2')
-          .bind(tenantId, id)
-          .run();
+        const [, delRes] = await this.db.batch([
+          this.db.prepare('DELETE FROM prod_r25_f02_mime_parts WHERE tenant_id = ?1 AND job_id = ?2')
+            .bind(tenantId, id),
+          this.db.prepare('DELETE FROM prod_r25_f02_mime_jobs WHERE tenant_id = ?1 AND id = ?2')
+            .bind(tenantId, id),
+        ]);
         if (existing) {
           this.jobsByCompositeKey.delete(key);
           this.idempotencyIndex.delete(`${tenantId}::${existing.idempotencyKey}`);
           this.deterministicCache.delete(`${tenantId}::${existing.contentSha256}`);
         }
-        return (delRes.meta?.changes ?? 0) > 0 || Boolean(existing);
+        return (delRes?.meta?.changes ?? 0) > 0;
       } catch {
         this.degradedTenants.add(tenantId);
       }
