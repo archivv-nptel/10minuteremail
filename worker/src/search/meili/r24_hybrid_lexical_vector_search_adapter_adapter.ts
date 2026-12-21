@@ -63,6 +63,16 @@ export type {
   ValidationSuccess,
 };
 
+export class HybridSearchCapacityError extends Error {
+  readonly code = "LOCAL_CORPUS_LIMIT";
+  readonly status = 503;
+
+  constructor() {
+    super("The local search corpus exceeds its budget; narrow the index or use a configured search backend.");
+    this.name = "HybridSearchCapacityError";
+  }
+}
+
 export class HybridSearchConflictError extends Error {
   readonly code: string;
   readonly status: number;
@@ -667,43 +677,47 @@ export class HybridSearchAdapterRepository {
     const startedAt = Date.now();
     const scopedTenantId = assertNonEmptyId(tenantId, "tenantId");
 
-    let rows: SearchSyncCheckpointRow[];
-    if (input.indexName !== undefined) {
-      const result = await this.db
-        .prepare(
-          `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
-                  vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
-                  version, created_at, updated_at, deleted_at
-           FROM f14_search_sync_checkpoints
-           WHERE tenant_id = ? AND index_name = ? AND deleted_at IS NULL
-           ORDER BY checkpoint_seq DESC`,
-        )
-        .bind(scopedTenantId, input.indexName)
-        .all<SearchSyncCheckpointRow>();
-      rows = result.results;
-    } else {
-      const result = await this.db
-        .prepare(
-          `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
-                  vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
-                  version, created_at, updated_at, deleted_at
-           FROM f14_search_sync_checkpoints
-           WHERE tenant_id = ? AND deleted_at IS NULL
-           ORDER BY checkpoint_seq DESC`,
-        )
-        .bind(scopedTenantId)
-        .all<SearchSyncCheckpointRow>();
-      rows = result.results;
-    }
+    const maxCandidates = 128;
+    const maxCorpusChars = 524_288;
+    type LocalRow = Pick<SearchSyncCheckpointRow, "id" | "index_name" | "document_id"> & {
+      title: string | null;
+      body_text: string | null;
+      vector_json: string | null;
+    };
+    const indexFilter = input.indexName === undefined ? "" : " AND index_name = ?";
+    const bindings = input.indexName === undefined
+      ? [scopedTenantId, maxCandidates + 1]
+      : [scopedTenantId, input.indexName, maxCandidates + 1];
+    const result = await this.db.prepare(
+      `SELECT id, index_name, document_id,
+              CASE WHEN length(CAST(title AS BLOB)) <= 2048 THEN title END AS title,
+              CASE WHEN length(CAST(body_text AS BLOB)) <= 131072 THEN body_text END AS body_text,
+              CASE WHEN length(CAST(vector_json AS BLOB)) <= 4096 THEN vector_json END AS vector_json
+       FROM f14_search_sync_checkpoints
+       WHERE tenant_id = ?${indexFilter} AND deleted_at IS NULL
+       LIMIT ?`,
+    ).bind(...bindings).all<LocalRow>();
+    if (!result.success) throw new Error("Local search storage is unavailable.");
+    const rows = result.results;
+    const limitError = () => new HybridSearchCapacityError();
+    // Never rank an arbitrary prefix: BM25 statistics and ranks depend on the
+    // complete corpus. Oversized or incomplete inputs fail explicitly.
+    if (rows.length > maxCandidates) throw limitError();
 
-    const candidates: HybridRankableDocument[] = rows.map((row) => ({
-      id: row.id,
-      indexName: row.index_name,
-      documentId: row.document_id,
-      title: row.title,
-      bodyText: row.body_text,
-      vector: parseVectorJson(row.vector_json),
-    }));
+    let corpusChars = 0;
+    const candidates: HybridRankableDocument[] = rows.map((row) => {
+      if (row.title == null || row.body_text == null || row.vector_json == null) throw limitError();
+      corpusChars += row.title.length + row.body_text.length + row.vector_json.length;
+      if (corpusChars > maxCorpusChars) throw limitError();
+      return {
+        id: row.id,
+        indexName: row.index_name,
+        documentId: row.document_id,
+        title: row.title,
+        bodyText: row.body_text,
+        vector: parseVectorJson(row.vector_json),
+      };
+    });
 
     const ranked = rankHybridDocuments(candidates, {
       queryText: input.queryText,

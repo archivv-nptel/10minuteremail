@@ -602,3 +602,31 @@ test("soft-delete excludes document from search while preserving immutable usage
   assert.ok(actions.includes("delete"));
   assert.equal(actions.filter((a) => a === "search").length, 2);
 });
+
+test("local search fails without returning partial results when its tenant corpus exceeds the budget", async () => {
+  const { createSqliteD1Database } = await import("../../core/test_d1_helper.mjs");
+  const db = createSqliteD1Database();
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  const { readFileSync } = await import("node:fs");
+  db.exec(readFileSync(new URL("../../../../db/migrations/r25-f14_r24_hybrid_lexical_vector_search_adapter.sql", import.meta.url), "utf8"));
+  db.exec(`WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n < 129)
+    INSERT INTO f14_search_sync_checkpoints
+      (id, tenant_id, index_name, document_id, title, body_text, vector_json, audit_checksum, index_hmac, created_at, updated_at)
+    SELECT 'a-' || n, 'tenant-a', CASE WHEN n = 1 THEN 'small' ELSE 'large' END,
+      'doc-' || n, 'synthetic', 'sample text', '[1,0,0,0]', 'unused', 'unused', '2026-12-22', '2026-12-22'
+    FROM nums;
+    INSERT INTO f14_search_sync_checkpoints
+      (id, tenant_id, index_name, document_id, title, body_text, vector_json, audit_checksum, index_hmac, created_at, updated_at)
+    VALUES ('b-1','tenant-b','small','other','synthetic','sample text','[1,0,0,0]','unused','unused','2026-12-22','2026-12-22');`);
+  const input = { queryText: "sample", rrfK: 60, topK: 10 };
+  await assert.rejects(() => repo.hybridSearch("tenant-a", input), { code: "LOCAL_CORPUS_LIMIT" });
+  assert.equal((await repo.listUsageLedger("tenant-a")).length, 0);
+  assert.equal((await repo.hybridSearch("tenant-a", { ...input, indexName: "small" })).totalCandidates, 1);
+  assert.equal((await repo.hybridSearch("tenant-b", input)).totalCandidates, 1);
+  await db.prepare("UPDATE f14_search_sync_checkpoints SET body_text = ? WHERE id = ?")
+    .bind("x".repeat(140_000), "a-1").run();
+  await assert.rejects(
+    () => repo.hybridSearch("tenant-a", { ...input, indexName: "small" }),
+    { code: "LOCAL_CORPUS_LIMIT" },
+  );
+});
