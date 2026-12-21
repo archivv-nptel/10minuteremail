@@ -194,6 +194,7 @@ export interface McpToolInvocationRecord {
   readonly riskLevel: McpRiskLevel;
   readonly approvalState: McpApprovalState;
   readonly approverId: string | null;
+  readonly executionAvailable: false;
   readonly result: Record<string, unknown> | null;
   readonly auditChecksum: string;
   readonly invocationHmac: string;

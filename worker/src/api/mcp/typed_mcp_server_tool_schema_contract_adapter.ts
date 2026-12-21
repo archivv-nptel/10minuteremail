@@ -1,5 +1,4 @@
 import {
-  MCP_CONTRACT_VERSION,
   MCP_TOOL_SCHEMAS,
   isValidApprovalTransition,
   validateInvokeMcpToolInput,
@@ -49,6 +48,16 @@ export class McpNotFoundError extends Error {
     super(message);
     this.name = "McpNotFoundError";
     this.code = code;
+  }
+}
+
+export class McpExecutionUnavailableError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = "MCP_EXECUTION_UNAVAILABLE";
+
+  constructor() {
+    super("This contract adapter does not have a tool dispatcher.");
+    this.name = "McpExecutionUnavailableError";
   }
 }
 
@@ -163,7 +172,11 @@ function mapRowToRecord(row: McpInvocationRow): McpToolInvocationRecord {
     riskLevel: row.risk_level,
     approvalState: row.approval_state,
     approverId: row.approver_id,
-    result: row.result_json !== null ? parseJsonObject(row.result_json) : null,
+    // Prior versions stored synthetic execution payloads, not tool results.
+    result: row.approval_state === "executed"
+      ? { status: "unverified_legacy" }
+      : row.result_json !== null ? parseJsonObject(row.result_json) : null,
+    executionAvailable: false,
     auditChecksum: row.audit_checksum,
     invocationHmac: row.invocation_hmac,
     version: row.version,
@@ -171,55 +184,6 @@ function mapRowToRecord(row: McpInvocationRow): McpToolInvocationRecord {
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at,
   };
-}
-
-function buildExecutionResult(
-  toolName: McpToolName,
-  args: Record<string, unknown>,
-  actorId: string,
-  executedAt: string,
-  approverId: string | null,
-  approverNote?: string,
-): Record<string, unknown> {
-  const base: Record<string, unknown> = {
-    contractVersion: MCP_CONTRACT_VERSION,
-    toolName,
-    status: "executed",
-    executedBy: actorId,
-    executedAt,
-  };
-  if (approverId !== null) {
-    base.approvedBy = approverId;
-  }
-  if (approverNote !== undefined) {
-    base.approverNote = approverNote;
-  }
-
-  switch (toolName) {
-    case "mailbox.list_messages": {
-      const limit = typeof args.limit === "number" ? args.limit : 25;
-      base.limitApplied = limit;
-      base.messages = [];
-      break;
-    }
-    case "mailbox.extract_otp": {
-      base.messageId = args.messageId;
-      base.otpExtracted = true;
-      break;
-    }
-    case "mailbox.send_reply": {
-      base.to = args.to;
-      base.subject = args.subject;
-      base.dispatched = true;
-      break;
-    }
-    case "vault.rotate_key": {
-      base.vaultId = args.vaultId;
-      base.rotated = true;
-      break;
-    }
-  }
-  return base;
 }
 
 const SELECT_INVOCATION_COLUMNS = [
@@ -319,6 +283,13 @@ export class McpToolContractRepository {
       throw new McpPolicyError(validation.message, validation.code);
     }
 
+    const validInput = validation.value;
+    const schema = MCP_TOOL_SCHEMAS[validInput.toolName];
+    if (!schema.requiresHumanApproval) {
+      throw new McpExecutionUnavailableError();
+    }
+    const argumentsJson = canonicalStringify(validInput.arguments);
+
     const normalizedKey =
       typeof idempotencyKey === "string" && idempotencyKey.trim().length > 0
         ? idempotencyKey.trim()
@@ -333,6 +304,9 @@ export class McpToolContractRepository {
         .first<McpInvocationRow>();
 
       if (existingRow !== null) {
+        if (existingRow.tool_name !== validInput.toolName || existingRow.arguments_json !== argumentsJson) {
+          throw new McpConflictError("Idempotency key is already attached to another request.", "MCP_IDEMPOTENCY_CONFLICT");
+        }
         const latencyMs = Math.max(0, Date.now() - startedAt);
         await this.appendUsageLedger(
           tenantId,
@@ -349,29 +323,11 @@ export class McpToolContractRepository {
       }
     }
 
-    const validInput = validation.value;
-    const schema = MCP_TOOL_SCHEMAS[validInput.toolName];
     const nowIso = new Date().toISOString();
     const id = crypto.randomUUID();
     const version = 1;
-    const approvalState: McpApprovalState = schema.requiresHumanApproval
-      ? "pending_approval"
-      : "executed";
-
-    const resultObj =
-      approvalState === "executed"
-        ? buildExecutionResult(
-            validInput.toolName,
-            validInput.arguments,
-            actorId,
-            nowIso,
-            null,
-          )
-        : null;
-
-    const argumentsJson = canonicalStringify(validInput.arguments);
-    const resultJson =
-      resultObj !== null ? canonicalStringify(resultObj) : null;
+    const approvalState = "pending_approval";
+    const resultJson = null;
 
     const { auditChecksum, invocationHmac } = await this.computeIntegrityProofs({
       id,
@@ -413,9 +369,7 @@ export class McpToolContractRepository {
     await this.appendUsageLedger(
       tenantId,
       id,
-      approvalState === "executed"
-        ? "invoke_executed"
-        : "invoke_pending_approval",
+      "invoke_pending_approval",
       latencyMs,
       nowIso,
     );
@@ -430,7 +384,8 @@ export class McpToolContractRepository {
       riskLevel: schema.riskLevel,
       approvalState,
       approverId: null,
-      result: resultObj,
+      result: null,
+      executionAvailable: false,
       auditChecksum,
       invocationHmac,
       version,
@@ -526,17 +481,12 @@ export class McpToolContractRepository {
         ? actorId
         : existing.approverId;
 
-    let nextResult: Record<string, unknown> | null = existing.result;
     if (validInput.approvalState === "executed") {
-      nextResult = buildExecutionResult(
-        existing.toolName,
-        existing.arguments,
-        actorId,
-        nowIso,
-        nextApproverId,
-        validInput.approverNote,
-      );
-    } else if (validInput.approverNote !== undefined) {
+      throw new McpExecutionUnavailableError();
+    }
+
+    let nextResult: Record<string, unknown> | null = existing.result;
+    if (validInput.approverNote !== undefined) {
       nextResult = {
         decision: validInput.approvalState,
         decidedBy: actorId,

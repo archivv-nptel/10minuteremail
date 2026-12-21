@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 
 import {
   MCP_TOOL_SCHEMAS,
@@ -8,196 +10,40 @@ import {
 } from "./typed_mcp_server_tool_schema_contract_schema.ts";
 import {
   McpConflictError,
+  McpExecutionUnavailableError,
   McpNotFoundError,
   McpPolicyError,
   McpToolContractRepository,
 } from "./typed_mcp_server_tool_schema_contract_adapter.ts";
 
-class MockD1PreparedStatement {
-  constructor(db, sql, params = []) {
-    this.db = db;
-    this.sql = sql;
-    this.params = params;
-  }
+const migration = readFileSync(
+  new URL("../../../../db/migrations/r25-f12_typed_mcp_server_tool_schema_contract.sql", import.meta.url),
+  "utf8",
+);
 
-  bind(...params) {
-    return new MockD1PreparedStatement(this.db, this.sql, params);
-  }
-
-  async first() {
-    return this.db.executeFirst(this.sql, this.params);
-  }
-
-  async all() {
-    return {
-      success: true,
-      results: this.db.executeAll(this.sql, this.params),
-    };
-  }
-
-  async run() {
-    return this.db.executeRun(this.sql, this.params);
-  }
-}
-
-class MockD1Database {
+class SqliteD1Database {
   constructor() {
-    this.invocations = [];
-    this.usageLedger = [];
+    this.sql = new DatabaseSync(":memory:");
+    this.sql.exec(migration);
+  }
+
+  get invocations() {
+    return this.sql.prepare("SELECT * FROM f12_mcp_tool_invocations").all();
+  }
+
+  get usageLedger() {
+    return this.sql.prepare("SELECT * FROM f12_mcp_usage_ledger ORDER BY rowid").all();
   }
 
   prepare(sql) {
-    return new MockD1PreparedStatement(this, sql);
-  }
-
-  executeFirst(sql, params) {
-    if (sql.includes("FROM f12_mcp_tool_invocations") && sql.includes("idempotency_key = ?")) {
-      const [tenantId, idempotencyKey] = params;
-      const found = this.invocations.find(
-        (row) =>
-          row.tenant_id === tenantId &&
-          row.idempotency_key === idempotencyKey &&
-          row.deleted_at === null,
-      );
-      return found ? { ...found } : null;
-    }
-
-    if (sql.includes("FROM f12_mcp_tool_invocations") && sql.includes("id = ?")) {
-      const [tenantId, id] = params;
-      const found = this.invocations.find(
-        (row) =>
-          row.tenant_id === tenantId &&
-          row.id === id &&
-          row.deleted_at === null,
-      );
-      return found ? { ...found } : null;
-    }
-
-    throw new Error(`Unsupported MockD1 first SQL: ${sql}`);
-  }
-
-  executeAll(sql, params) {
-    if (sql.includes("FROM f12_mcp_tool_invocations") && sql.includes("ORDER BY created_at DESC")) {
-      const [tenantId, limit] = params;
-      return this.invocations
-        .filter((row) => row.tenant_id === tenantId && row.deleted_at === null)
-        .sort((a, b) => {
-          if (a.created_at !== b.created_at) {
-            return b.created_at.localeCompare(a.created_at);
-          }
-          return b.id.localeCompare(a.id);
-        })
-        .slice(0, limit)
-        .map((row) => ({ ...row }));
-    }
-
-    throw new Error(`Unsupported MockD1 all SQL: ${sql}`);
-  }
-
-  executeRun(sql, params) {
-    if (sql.startsWith("INSERT INTO f12_mcp_tool_invocations")) {
-      const [
-        id,
-        tenant_id,
-        idempotency_key,
-        tool_name,
-        capability_scope,
-        arguments_json,
-        risk_level,
-        approval_state,
-        approver_id,
-        result_json,
-        audit_checksum,
-        invocation_hmac,
-        version,
-        created_at,
-        updated_at,
-      ] = params;
-      this.invocations.push({
-        id,
-        tenant_id,
-        idempotency_key,
-        tool_name,
-        capability_scope,
-        arguments_json,
-        risk_level,
-        approval_state,
-        approver_id,
-        result_json,
-        audit_checksum,
-        invocation_hmac,
-        version,
-        created_at,
-        updated_at,
-        deleted_at: null,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (sql.startsWith("INSERT INTO f12_mcp_usage_ledger")) {
-      const [id, tenant_id, invocation_id, action, latency_ms, created_at] = params;
-      this.usageLedger.push({
-        id,
-        tenant_id,
-        invocation_id,
-        action,
-        latency_ms,
-        created_at,
-      });
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (sql.startsWith("UPDATE f12_mcp_tool_invocations SET approval_state = ?")) {
-      const [
-        approval_state,
-        approver_id,
-        result_json,
-        audit_checksum,
-        invocation_hmac,
-        version,
-        updated_at,
-        tenant_id,
-        id,
-        expected_version,
-      ] = params;
-      const target = this.invocations.find(
-        (row) =>
-          row.tenant_id === tenant_id &&
-          row.id === id &&
-          row.version === expected_version &&
-          row.deleted_at === null,
-      );
-      if (!target) {
-        return { success: true, meta: { changes: 0 } };
-      }
-      target.approval_state = approval_state;
-      target.approver_id = approver_id;
-      target.result_json = result_json;
-      target.audit_checksum = audit_checksum;
-      target.invocation_hmac = invocation_hmac;
-      target.version = version;
-      target.updated_at = updated_at;
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    if (sql.startsWith("UPDATE f12_mcp_tool_invocations SET deleted_at = ?")) {
-      const [deleted_at, updated_at, tenant_id, id] = params;
-      const target = this.invocations.find(
-        (row) =>
-          row.tenant_id === tenant_id &&
-          row.id === id &&
-          row.deleted_at === null,
-      );
-      if (!target) {
-        return { success: true, meta: { changes: 0 } };
-      }
-      target.deleted_at = deleted_at;
-      target.updated_at = updated_at;
-      target.version += 1;
-      return { success: true, meta: { changes: 1 } };
-    }
-
-    throw new Error(`Unsupported MockD1 run SQL: ${sql}`);
+    const statement = this.sql.prepare(sql);
+    return {
+      bind: (...params) => ({
+        first: async () => statement.get(...params) ?? null,
+        all: async () => ({ success: true, results: statement.all(...params) }),
+        run: async () => ({ success: true, meta: statement.run(...params) }),
+      }),
+    };
   }
 }
 
@@ -295,7 +141,7 @@ test("missing capability scope fails closed in validator and repository", async 
   assert.equal(missingWrite.ok, false);
   assert.equal(missingWrite.code, "MISSING_CAPABILITY_SCOPE");
 
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "test-signing-secret");
 
   await assert.rejects(
@@ -314,26 +160,20 @@ test("missing capability scope fails closed in validator and repository", async 
 });
 
 test("HITL approval state machine enforces valid transitions and rejects invalid ones", async () => {
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "hitl-secret-key");
 
-  // Low risk auto-executes
-  const lowRes = await repo.invokeTool("tenant-a", "agent-1", {
-    toolName: "mailbox.list_messages",
-    grantedScopes: ["mcp:read"],
-    arguments: { limit: 10 },
-  });
-  assert.equal(lowRes.record.approvalState, "executed");
-  assert.notEqual(lowRes.record.result, null);
-
-  // Medium risk auto-executes
-  const medRes = await repo.invokeTool("tenant-a", "agent-1", {
-    toolName: "mailbox.extract_otp",
-    grantedScopes: ["mcp:read"],
-    arguments: { messageId: "msg-42" },
-  });
-  assert.equal(medRes.record.approvalState, "executed");
-  assert.equal(medRes.record.result?.messageId, "msg-42");
+  for (const request of [
+    { toolName: "mailbox.list_messages", arguments: { limit: 10 } },
+    { toolName: "mailbox.extract_otp", arguments: { messageId: "synthetic-message" } },
+  ]) {
+    await assert.rejects(
+      () => repo.invokeTool("tenant-a", "agent-1", { ...request, grantedScopes: ["mcp:read"] }),
+      (err) => err instanceof McpExecutionUnavailableError && err.statusCode === 503,
+    );
+  }
+  assert.deepEqual(db.invocations, []);
+  assert.deepEqual(db.usageLedger, []);
 
   // High risk starts in pending_approval
   const highRes = await repo.invokeTool("tenant-a", "agent-1", {
@@ -388,35 +228,22 @@ test("HITL approval state machine enforces valid transitions and rejects invalid
     (err) => err instanceof McpPolicyError,
   );
 
-  // approved -> executed
-  const executed = await repo.updateInvocation(
-    "tenant-a",
-    "executor-worker",
-    highRes.record.id,
-    {
+  const ledgerCount = db.usageLedger.length;
+  await assert.rejects(
+    () => repo.updateInvocation("tenant-a", "executor-worker", highRes.record.id, {
       expectedVersion: 2,
       approvalState: "executed",
-    },
+    }),
+    (err) => err instanceof McpExecutionUnavailableError,
   );
-  assert.equal(executed.approvalState, "executed");
-  assert.equal(executed.version, 3);
-  assert.equal(executed.result?.dispatched, true);
-  assert.equal(executed.result?.approvedBy, "human-approver");
+  assert.deepEqual(await repo.getInvocation("tenant-a", highRes.record.id), approved);
+  assert.equal(db.usageLedger.length, ledgerCount);
 
-  // executed -> approved is invalid
-  await assert.rejects(
-    () =>
-      repo.updateInvocation("tenant-a", "human-approver", highRes.record.id, {
-        expectedVersion: 3,
-        approvalState: "approved",
-      }),
-    (err) => err instanceof McpPolicyError,
-  );
 });
 
 test("SHA-256 audit checksum and HMAC-SHA256 signature verify deterministically", async () => {
   const secret = "super-secret-signing-key-2026";
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, secret);
 
   const { record } = await repo.invokeTool("tenant-crypto", "agent-c", {
@@ -451,16 +278,16 @@ test("SHA-256 audit checksum and HMAC-SHA256 signature verify deterministically"
 });
 
 test("idempotency key replays existing invocation without creating duplicates", async () => {
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "idem-secret");
 
   const first = await repo.invokeTool(
     "tenant-a",
     "agent-1",
     {
-      toolName: "mailbox.extract_otp",
-      grantedScopes: ["mcp:read"],
-      arguments: { messageId: "msg-900" },
+      toolName: "vault.rotate_key",
+      grantedScopes: ["mcp:admin"],
+      arguments: { vaultId: "synthetic-vault" },
     },
     "idem-key-123",
   );
@@ -470,9 +297,9 @@ test("idempotency key replays existing invocation without creating duplicates", 
     "tenant-a",
     "agent-1",
     {
-      toolName: "mailbox.extract_otp",
-      grantedScopes: ["mcp:read"],
-      arguments: { messageId: "msg-900" },
+      toolName: "vault.rotate_key",
+      grantedScopes: ["mcp:admin"],
+      arguments: { vaultId: "synthetic-vault" },
     },
     "idem-key-123",
   );
@@ -487,9 +314,9 @@ test("idempotency key replays existing invocation without creating duplicates", 
     "tenant-b",
     "agent-2",
     {
-      toolName: "mailbox.extract_otp",
-      grantedScopes: ["mcp:read"],
-      arguments: { messageId: "msg-900" },
+      toolName: "vault.rotate_key",
+      grantedScopes: ["mcp:admin"],
+      arguments: { vaultId: "synthetic-vault" },
     },
     "idem-key-123",
   );
@@ -499,7 +326,7 @@ test("idempotency key replays existing invocation without creating duplicates", 
 });
 
 test("optimistic locking raises 409 McpConflictError on stale expectedVersion", async () => {
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "lock-secret");
 
   const { record } = await repo.invokeTool("tenant-a", "agent-1", {
@@ -528,7 +355,7 @@ test("optimistic locking raises 409 McpConflictError on stale expectedVersion", 
 });
 
 test("soft-delete hides invocation while preserving immutable usage ledger", async () => {
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "delete-secret");
 
   const { record } = await repo.invokeTool("tenant-a", "agent-1", {
@@ -567,7 +394,7 @@ test("soft-delete hides invocation while preserving immutable usage ledger", asy
 });
 
 test("tenant isolation blocks cross-tenant reads, updates, and deletes", async () => {
-  const db = new MockD1Database();
+  const db = new SqliteD1Database();
   const repo = new McpToolContractRepository(db, "iso-secret");
 
   const { record } = await repo.invokeTool("tenant-alpha", "agent-a", {
@@ -597,4 +424,32 @@ test("tenant isolation blocks cross-tenant reads, updates, and deletes", async (
   const stillThere = await repo.getInvocation("tenant-alpha", record.id);
   assert.notEqual(stillThere, null);
   assert.equal(stillThere?.approvalState, "pending_approval");
+});
+
+test("legacy stub results are not returned as verified executions", async () => {
+  const db = new SqliteD1Database();
+  const repo = new McpToolContractRepository(db, "test-secret");
+  const input = {
+    toolName: "vault.rotate_key",
+    grantedScopes: ["mcp:admin"],
+    arguments: { vaultId: "synthetic-vault" },
+  };
+  const { record } = await repo.invokeTool("tenant-a", "agent-a", input, "key");
+  const legacy = JSON.stringify({ status: "executed", rotated: true });
+  db.sql.prepare("UPDATE f12_mcp_tool_invocations SET approval_state = 'executed', result_json = ?").run(legacy);
+  for (const found of [
+    await repo.getInvocation("tenant-a", record.id),
+    ...(await repo.listInvocations("tenant-a")),
+    (await repo.invokeTool("tenant-a", "agent-a", input, "key")).record,
+  ]) {
+    assert.equal(found.executionAvailable, false);
+    assert.deepEqual(found.result, { status: "unverified_legacy" });
+  }
+  assert.equal(db.invocations[0].result_json, legacy);
+  await assert.rejects(
+    () => repo.invokeTool("tenant-a", "agent-a", {
+      ...input, arguments: { vaultId: "other-synthetic-vault" },
+    }, "key"),
+    (err) => err instanceof McpConflictError && err.code === "MCP_IDEMPOTENCY_CONFLICT",
+  );
 });
