@@ -322,19 +322,19 @@ export class ReportScheduleRepository {
     this.signingSecret = signingSecret;
   }
 
-  private async appendLedger(
+  private ledgerForChange(
     tenantId: string,
-    scheduleId: string | null,
+    scheduleId: string,
     action: string,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
-    await this.db
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
-        'INSERT INTO f23_bi_usage_ledger (id, tenant_id, schedule_id, action, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO f23_bi_usage_ledger (id, tenant_id, schedule_id, action, latency_ms, created_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
       )
-      .bind(crypto.randomUUID(), tenantId, scheduleId, action, latencyMs, createdAt)
-      .run();
+      .bind(crypto.randomUUID(), tenantId, scheduleId, action, latencyMs, createdAt);
   }
 
   private async computeIntegrity(
@@ -358,20 +358,6 @@ export class ReportScheduleRepository {
   ): Promise<{ record: ReportScheduleRecord; embedToken: MintedEmbedToken | null; deduplicated: boolean }> {
     const startedAt = Date.now();
     const normKey = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-
-    if (normKey !== null) {
-      const existing = await this.db
-        .prepare(
-          `SELECT ${SELECT_COLS} FROM f23_report_schedules WHERE tenant_id = ? AND idempotency_key = ? AND deleted_at IS NULL LIMIT 1`,
-        )
-        .bind(tenantId, normKey)
-        .first<ReportScheduleRow>();
-      if (existing) {
-        const latencyMs = Math.max(0, Date.now() - startedAt);
-        await this.appendLedger(tenantId, existing.id, 'create_replay', latencyMs, new Date().toISOString());
-        return { record: mapRow(existing), embedToken: null, deduplicated: true };
-      }
-    }
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
@@ -401,9 +387,10 @@ export class ReportScheduleRepository {
       version: 1,
     });
 
-    await this.db
+    const insert = this.db
       .prepare(
-        `INSERT INTO f23_report_schedules (${SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO f23_report_schedules (${SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
       )
       .bind(
         id,
@@ -422,11 +409,28 @@ export class ReportScheduleRepository {
         1,
         nowIso,
         nowIso,
-      )
-      .run();
-
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'create', latencyMs, nowIso);
+      );
+    const [result] = await this.db.batch([
+      insert,
+      this.ledgerForChange(tenantId, id, 'create', Math.max(0, Date.now() - startedAt), nowIso),
+    ]);
+    if (result.meta.changes === 0) {
+      const existing = await this.db
+        .prepare(
+          `SELECT ${SELECT_COLS} FROM f23_report_schedules WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1`,
+        )
+        .bind(tenantId, normKey)
+        .first<ReportScheduleRow>();
+      if (
+        !existing || existing.deleted_at !== null || existing.version !== 1 ||
+        existing.dashboard_slug !== input.dashboardSlug || existing.schedule_cron !== input.scheduleCron ||
+        existing.embed_ttl_seconds !== input.embedTtlSeconds || existing.allowed_filters_json !== allowedFiltersJson ||
+        existing.render_p95_ms !== renderP95Ms
+      ) {
+        throw new ReportScheduleConflictError('Idempotency key already used for a different or superseded schedule.');
+      }
+      return { record: mapRow(existing), embedToken: null, deduplicated: true };
+    }
 
     return {
       record: {
@@ -513,7 +517,7 @@ export class ReportScheduleRepository {
       version: nextVersion,
     });
 
-    const res = await this.db
+    const mutation = this.db
       .prepare(
         `UPDATE f23_report_schedules
          SET schedule_cron = ?, embed_ttl_seconds = ?, allowed_filters_json = ?,
@@ -534,15 +538,16 @@ export class ReportScheduleRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
+      );
+    const [res] = await this.db.batch([
+      mutation,
+      this.ledgerForChange(tenantId, id, 'update', Math.max(0, Date.now() - startedAt), nowIso),
+    ]);
 
     if (res.meta.changes === 0) {
       throw new ReportScheduleConflictError(`Concurrent modification detected for '${id}'.`);
     }
 
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'update', latencyMs, nowIso);
 
     return {
       ...existing,
@@ -594,7 +599,7 @@ export class ReportScheduleRepository {
       version: nextVersion,
     });
 
-    const res = await this.db
+    const mutation = this.db
       .prepare(
         `UPDATE f23_report_schedules
          SET last_embed_token_jti = ?, last_embed_token_sha256 = ?,
@@ -611,15 +616,16 @@ export class ReportScheduleRepository {
         tenantId,
         id,
         existing.version,
-      )
-      .run();
+      );
+    const [res] = await this.db.batch([
+      mutation,
+      this.ledgerForChange(tenantId, id, 'mint_token', Math.max(0, Date.now() - startedAt), nowIso),
+    ]);
 
     if (res.meta.changes === 0) {
       throw new ReportScheduleConflictError(`Concurrent modification detected while minting token for '${id}'.`);
     }
 
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'mint_token', latencyMs, nowIso);
 
     return {
       record: {
@@ -638,17 +644,18 @@ export class ReportScheduleRepository {
   async softDelete(tenantId: string, id: string): Promise<void> {
     const startedAt = Date.now();
     const nowIso = new Date().toISOString();
-    const res = await this.db
+    const mutation = this.db
       .prepare(
         'UPDATE f23_report_schedules SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
       )
-      .bind(nowIso, nowIso, tenantId, id)
-      .run();
+      .bind(nowIso, nowIso, tenantId, id);
+    const [res] = await this.db.batch([
+      mutation,
+      this.ledgerForChange(tenantId, id, 'delete', Math.max(0, Date.now() - startedAt), nowIso),
+    ]);
     if (res.meta.changes === 0) {
       throw new ReportScheduleNotFoundError(`Report schedule '${id}' not found.`);
     }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'delete', latencyMs, nowIso);
   }
 
   async countUsageEvents(tenantId: string): Promise<number> {

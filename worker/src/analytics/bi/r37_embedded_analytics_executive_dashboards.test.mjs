@@ -26,6 +26,17 @@ function createDb() {
   sqlite.exec(SCHEMA_SQL);
   return {
     sqlite,
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const result = statements.map((stmt) => stmt.runSync());
+        sqlite.exec('COMMIT');
+        return result;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -44,7 +55,7 @@ function createDb() {
             meta: { changes: 0 },
           };
         },
-        async run() {
+        runSync() {
           const info = sqlite.prepare(sql).run(...params);
           return {
             results: [],
@@ -52,6 +63,7 @@ function createDb() {
             meta: { changes: Number(info.changes ?? 0) },
           };
         },
+        async run() { return stmt.runSync(); },
       };
       return stmt;
     },
@@ -202,6 +214,7 @@ describe('R25-F23 R37 Embedded Analytics & Executive Dashboards', () => {
         scheduleCron: '0 9 * * 1',
         embedTtlSeconds: 300,
         allowedFilters: ['region', 'product'],
+        renderP95Ms: 88.2,
       },
       'idem-bi-001',
     );
@@ -259,8 +272,37 @@ describe('R25-F23 R37 Embedded Analytics & Executive Dashboards', () => {
     assert.equal(await repo.getById('tenant-a', c1.record.id), null);
     assert.equal((await repo.list('tenant-a')).length, 0);
 
-    // Immutable usage ledger: create, create_replay, update, mint_token, delete = 5
-    assert.equal(await repo.countUsageEvents('tenant-a'), 5);
+    // Immutable usage ledger: create, update, mint_token, delete = 4
+    assert.equal(await repo.countUsageEvents('tenant-a'), 4);
     assert.equal(await repo.countUsageEvents('tenant-b'), 0);
   });
+});
+
+const schedule = { dashboardSlug: 'synthetic-report', scheduleCron: '0 9 * * 1', allowedFilters: [], embedTtlSeconds: 300 };
+
+it('rolls back a failed usage insert for create, update, rotation metadata, and delete', async () => {
+  const db = createDb();
+  const repo = new ReportScheduleRepository(db, 'test-fixture-secret');
+  const { record } = await repo.create('tenant', schedule);
+  db.sqlite.exec("CREATE TRIGGER fail_usage BEFORE INSERT ON f23_bi_usage_ledger BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+  await assert.rejects(() => repo.create('tenant', schedule, 'rollback'), /synthetic failure/);
+  await assert.rejects(() => repo.update('tenant', record.id, { expectedVersion: 1, scheduleCron: '0 8 * * 1' }), /synthetic failure/);
+  await assert.rejects(() => repo.mintToken('tenant', record.id), /synthetic failure/);
+  await assert.rejects(() => repo.softDelete('tenant', record.id), /synthetic failure/);
+  assert.deepEqual(await repo.list('tenant'), [record]);
+  assert.equal(await repo.countUsageEvents('tenant'), 1);
+});
+
+it('concurrent exact retries create one schedule and return the embed token only once', async () => {
+  const db = createDb();
+  const a = new ReportScheduleRepository(db, 'test-fixture-secret');
+  const b = new ReportScheduleRepository(db, 'test-fixture-secret');
+  const out = await Promise.all([a,b,a,b].map((repo) => repo.create('tenant', schedule, 'same')));
+  assert.equal(out.filter((item) => item.embedToken !== null).length, 1);
+  assert.equal(new Set(out.map((item) => item.record.id)).size, 1);
+  assert.equal(await a.countUsageEvents('tenant'), 1);
+  await assert.rejects(() => a.create('tenant', { ...schedule, scheduleCron: '0 8 * * 1' }, 'same'), ReportScheduleConflictError);
+  await a.softDelete('tenant', out[0].record.id);
+  await assert.rejects(() => b.create('tenant', schedule, 'same'), ReportScheduleConflictError);
+  assert.equal(await a.countUsageEvents('tenant'), 2);
 });
