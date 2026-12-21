@@ -145,25 +145,28 @@ export class TransactionalBatchRepository {
     signingSecret: string,
     nowFn: () => Date = () => new Date(),
   ) {
+    if (typeof signingSecret !== 'string' || signingSecret.trim().length === 0) {
+      throw new Error('Transactional webhook signing secret is required.');
+    }
     this.db = db;
     this.signingSecret = signingSecret;
     this.nowFn = nowFn;
   }
 
-  private async appendUsageLedger(
+  private usageLedgerStatement(
     tenantId: string,
     batchId: string,
     action: string,
     recipientCount: number,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
+  ): D1PreparedStatement {
     const ledgerId = `usage_${crypto.randomUUID()}`;
-    await this.db
+    return this.db
       .prepare(
         `INSERT INTO f07_transactional_usage_ledger
          (id, tenant_id, batch_id, action, recipient_count, latency_ms, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1`,
       )
       .bind(
         ledgerId,
@@ -173,8 +176,35 @@ export class TransactionalBatchRepository {
         recipientCount,
         latencyMs,
         createdAt,
-      )
-      .run();
+      );
+  }
+
+  private async runMutation(
+    mutation: D1PreparedStatement,
+    ledger: D1PreparedStatement,
+  ): Promise<boolean> {
+    // D1 executes the statements in order in one transaction. The ledger insert
+    // checks the preceding write's row count so a stale edit leaves no entry.
+    const [write, audit] = await this.db.batch([mutation, ledger]);
+    if (!write?.success || !audit?.success || ![0, 1].includes(write.meta.changes) ||
+        write.meta.changes !== audit.meta.changes) {
+      throw new Error('Transactional batch storage returned an unexpected result.');
+    }
+    return write.meta.changes === 1;
+  }
+
+  private async findIdempotentBatch(tenantId: string, key: string): Promise<BatchRow | null> {
+    return this.db
+      .prepare(
+          `SELECT id, tenant_id, idempotency_key, template_name, subject_template, html_template,
+                  recipients_json, rendered_count, status, backoff_schedule_json, audit_checksum,
+                  webhook_hmac, version, created_at, updated_at, deleted_at
+           FROM f07_transactional_batches
+           WHERE tenant_id = ?1 AND idempotency_key = ?2
+           LIMIT 1`,
+        )
+      .bind(tenantId, key)
+      .first<BatchRow>();
   }
 
   async createBatch(
@@ -190,31 +220,16 @@ export class TransactionalBatchRepository {
         : null;
 
     if (normalizedIdemKey !== null) {
-      const existingRow = await this.db
-        .prepare(
-          `SELECT id, tenant_id, idempotency_key, template_name, subject_template, html_template,
-                  recipients_json, rendered_count, status, backoff_schedule_json, audit_checksum,
-                  webhook_hmac, version, created_at, updated_at, deleted_at
-           FROM f07_transactional_batches
-           WHERE tenant_id = ?1 AND idempotency_key = ?2
-           LIMIT 1`,
-        )
-        .bind(tenantId, normalizedIdemKey)
-        .first<BatchRow>();
-
-      if (existingRow) {
-        return {
-          batch: mapBatchRow(existingRow),
-          replayed: true,
-        };
-      }
+      const existingRow = await this.findIdempotentBatch(tenantId, normalizedIdemKey);
+      if (existingRow) return { batch: mapBatchRow(existingRow), replayed: true };
     }
 
     // Safely render each recipient template to verify and count rendered messages
     let renderedCount = 0;
+    let remainingOutput = 2 * 1024 * 1024;
     for (const recipient of input.recipients) {
-      renderTemplateSafely(input.subjectTemplate, recipient.variables);
-      renderTemplateSafely(input.htmlTemplate, recipient.variables);
+      remainingOutput -= renderTemplateSafely(input.subjectTemplate, recipient.variables, remainingOutput).rendered.length;
+      remainingOutput -= renderTemplateSafely(input.htmlTemplate, recipient.variables, remainingOutput).rendered.length;
       renderedCount += 1;
     }
 
@@ -257,7 +272,7 @@ export class TransactionalBatchRepository {
       this.signingSecret,
     );
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f07_transactional_batches
          (id, tenant_id, idempotency_key, template_name, subject_template, html_template,
@@ -282,18 +297,24 @@ export class TransactionalBatchRepository {
         nowIso,
         nowIso,
         null,
-      )
-      .run();
+      );
 
     const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'batch.created',
-      renderedCount,
-      latencyMs,
-      nowIso,
-    );
+    try {
+      const created = await this.runMutation(
+        insert,
+        this.usageLedgerStatement(tenantId, id, 'batch.created', renderedCount, latencyMs, nowIso),
+      );
+      if (!created) throw new Error('Transactional batch was not stored.');
+    } catch (error) {
+      // A concurrent, committed request with this tenant/key may have won.
+      // Without a committed winner, propagate the storage error.
+      if (normalizedIdemKey !== null) {
+        const existing = await this.findIdempotentBatch(tenantId, normalizedIdemKey);
+        if (existing) return { batch: mapBatchRow(existing), replayed: true };
+      }
+      throw error;
+    }
 
     const batch: TransactionalBatchRecord = {
       id,
@@ -318,6 +339,21 @@ export class TransactionalBatchRepository {
     };
 
     return { batch, replayed: false };
+  }
+
+  async getProgress(tenantId: string, id: string) {
+    return this.db.prepare(
+      `SELECT id, status, rendered_count AS renderedCount, version,
+              updated_at AS updatedAt, deleted_at AS deletedAt
+         FROM f07_transactional_batches WHERE tenant_id = ?1 AND id = ?2`,
+    ).bind(tenantId, id).first<{
+      id: string;
+      status: TransactionalBatchStatus;
+      renderedCount: number;
+      version: number;
+      updatedAt: string;
+      deletedAt: string | null;
+    }>();
   }
 
   async listBatches(
@@ -411,7 +447,7 @@ export class TransactionalBatchRepository {
       this.signingSecret,
     );
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f07_transactional_batches
          SET status = ?1,
@@ -432,28 +468,18 @@ export class TransactionalBatchRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
+      );
 
-    if (
-      updateResult.meta &&
-      typeof updateResult.meta.changes === 'number' &&
-      updateResult.meta.changes === 0
-    ) {
+    const latencyMs = Number((performance.now() - started).toFixed(3));
+    const updated = await this.runMutation(
+      update,
+      this.usageLedgerStatement(tenantId, id, 'batch.updated', existing.renderedCount, latencyMs, nowIso),
+    );
+    if (!updated) {
       throw new TransactionalConflictError(
         `Concurrent modification detected for batch ${id} at version ${String(input.expectedVersion)}.`,
       );
     }
-
-    const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'batch.updated',
-      existing.renderedCount,
-      latencyMs,
-      nowIso,
-    );
 
     return {
       ...existing,
@@ -514,7 +540,7 @@ export class TransactionalBatchRepository {
     );
 
     // Soft-delete only: preserves immutable f07_transactional_usage_ledger records
-    await this.db
+    const remove = this.db
       .prepare(
         `UPDATE f07_transactional_batches
          SET deleted_at = ?1,
@@ -523,7 +549,7 @@ export class TransactionalBatchRepository {
              version = ?3,
              audit_checksum = ?4,
              webhook_hmac = ?5
-         WHERE tenant_id = ?6 AND id = ?7 AND deleted_at IS NULL`,
+         WHERE tenant_id = ?6 AND id = ?7 AND version = ?8 AND deleted_at IS NULL`,
       )
       .bind(
         nowIso,
@@ -533,18 +559,19 @@ export class TransactionalBatchRepository {
         webhookHmac,
         tenantId,
         id,
-      )
-      .run();
+        existing.version,
+      );
 
     const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'batch.deleted',
-      0,
-      latencyMs,
-      nowIso,
+    const deleted = await this.runMutation(
+      remove,
+      this.usageLedgerStatement(tenantId, id, 'batch.deleted', 0, latencyMs, nowIso),
     );
+    if (!deleted) {
+      throw new TransactionalConflictError(
+        `Concurrent modification detected for batch ${id} at version ${String(existing.version)}.`,
+      );
+    }
 
     return {
       ...existing,

@@ -40,22 +40,31 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch] ?? ch);
 }
 
+export class TransactionalRenderBudgetError extends Error {}
+
 export function renderTemplateSafely(
   template: string,
   variables: Record<string, string> = {},
+  maxLength = Number.POSITIVE_INFINITY,
 ): RenderedTemplateResult {
+  let length = template.length;
+  if (length > maxLength) throw new TransactionalRenderBudgetError();
   const missingSet = new Set<string>();
   let escapedCount = 0;
 
   const rendered = template.replace(
     MUSTACHE_TOKEN_REGEX,
-    (_fullMatch: string, rawKey: string) => {
+    (match: string, rawKey: string) => {
+      length -= match.length;
       if (
         Object.prototype.hasOwnProperty.call(variables, rawKey) &&
         typeof variables[rawKey] === 'string'
       ) {
         const rawValue = variables[rawKey];
+        if (rawValue.length > maxLength - length) throw new TransactionalRenderBudgetError();
         const escaped = escapeHtml(rawValue);
+        length += escaped.length;
+        if (length > maxLength) throw new TransactionalRenderBudgetError();
         if (escaped !== rawValue) {
           escapedCount += 1;
         }
@@ -133,6 +142,9 @@ export async function signWebhookPayload(
   payload: string,
   signingSecret: string,
 ): Promise<string> {
+  if (typeof signingSecret !== 'string' || signingSecret.trim().length === 0) {
+    throw new Error('Transactional webhook signing secret is required.');
+  }
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',

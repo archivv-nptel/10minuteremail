@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 import {
   TransactionalBatchRepository,
   TransactionalConflictError,
@@ -19,231 +21,102 @@ import {
 
 const TEST_SIGNING_SECRET = 'r25-f07-webhook-hmac-signing-secret-2026';
 
-/**
- * Lightweight in-memory D1Database mock supporting f07_transactional_batches
- * and immutable f07_transactional_usage_ledger SQL statements.
- */
-function createMockD1Database() {
-  const batches = [];
-  const ledger = [];
-
+// Run the repository SQL against SQLite, with D1-style ordered transactional batches.
+function createTestD1(context) {
+  const db = new DatabaseSync(':memory:');
+  context.after(() => db.close());
+  db.exec(readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8'));
   return {
-    _batches: batches,
-    _ledger: ledger,
+    exec: (sql) => db.exec(sql),
+    count: (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,
     prepare(sql) {
-      const normalized = sql.replace(/\s+/g, ' ').trim();
-      let params = [];
-      const stmt = {
-        bind(...args) {
-          params = args;
-          return stmt;
+      const stmt = db.prepare(sql);
+      let args = {};
+      return {
+        bind(...values) {
+          args = Object.fromEntries(values.map((value, index) => [`?${index + 1}`, value]));
+          return this;
         },
-        async first() {
-          if (
-            normalized.startsWith('SELECT') &&
-            normalized.includes('FROM f07_transactional_batches') &&
-            normalized.includes('idempotency_key = ?2')
-          ) {
-            const [tenantId, idemKey] = params;
-            return (
-              batches.find(
-                (r) =>
-                  r.tenant_id === tenantId && r.idempotency_key === idemKey,
-              ) ?? null
-            );
-          }
-
-          if (
-            normalized.startsWith('SELECT') &&
-            normalized.includes('FROM f07_transactional_batches') &&
-            normalized.includes('id = ?2 AND deleted_at IS NULL')
-          ) {
-            const [tenantId, id] = params;
-            return (
-              batches.find(
-                (r) =>
-                  r.tenant_id === tenantId &&
-                  r.id === id &&
-                  r.deleted_at === null,
-              ) ?? null
-            );
-          }
-
-          return null;
-        },
-        async all() {
-          if (
-            normalized.startsWith('SELECT') &&
-            normalized.includes('FROM f07_transactional_batches') &&
-            normalized.includes('deleted_at IS NULL')
-          ) {
-            const [tenantId, limit] = params;
-            const rows = batches
-              .filter(
-                (r) => r.tenant_id === tenantId && r.deleted_at === null,
-              )
-              .sort((a, b) => b.created_at.localeCompare(a.created_at))
-              .slice(0, limit);
-            return { results: rows, success: true, meta: {} };
-          }
-
-          if (
-            normalized.startsWith('SELECT') &&
-            normalized.includes('FROM f07_transactional_usage_ledger')
-          ) {
-            if (normalized.includes('batch_id = ?2')) {
-              const [tenantId, batchId] = params;
-              const rows = ledger.filter(
-                (r) => r.tenant_id === tenantId && r.batch_id === batchId,
-              );
-              return { results: rows, success: true, meta: {} };
-            }
-            const [tenantId] = params;
-            const rows = ledger.filter((r) => r.tenant_id === tenantId);
-            return { results: rows, success: true, meta: {} };
-          }
-
-          return { results: [], success: true, meta: {} };
-        },
-        async run() {
-          if (normalized.startsWith('INSERT INTO f07_transactional_batches')) {
-            const [
-              id,
-              tenant_id,
-              idempotency_key,
-              template_name,
-              subject_template,
-              html_template,
-              recipients_json,
-              rendered_count,
-              status,
-              backoff_schedule_json,
-              audit_checksum,
-              webhook_hmac,
-              version,
-              created_at,
-              updated_at,
-              deleted_at,
-            ] = params;
-            batches.push({
-              id,
-              tenant_id,
-              idempotency_key,
-              template_name,
-              subject_template,
-              html_template,
-              recipients_json,
-              rendered_count,
-              status,
-              backoff_schedule_json,
-              audit_checksum,
-              webhook_hmac,
-              version,
-              created_at,
-              updated_at,
-              deleted_at,
-            });
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (
-            normalized.startsWith('INSERT INTO f07_transactional_usage_ledger')
-          ) {
-            const [
-              id,
-              tenant_id,
-              batch_id,
-              action,
-              recipient_count,
-              latency_ms,
-              created_at,
-            ] = params;
-            ledger.push({
-              id,
-              tenant_id,
-              batch_id,
-              action,
-              recipient_count,
-              latency_ms,
-              created_at,
-            });
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (
-            normalized.startsWith('UPDATE f07_transactional_batches SET status')
-          ) {
-            const [
-              status,
-              subject_template,
-              audit_checksum,
-              webhook_hmac,
-              version,
-              updated_at,
-              tenant_id,
-              id,
-              expectedVersion,
-            ] = params;
-            const row = batches.find(
-              (r) =>
-                r.tenant_id === tenant_id &&
-                r.id === id &&
-                r.version === expectedVersion &&
-                r.deleted_at === null,
-            );
-            if (!row) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            row.status = status;
-            row.subject_template = subject_template;
-            row.audit_checksum = audit_checksum;
-            row.webhook_hmac = webhook_hmac;
-            row.version = version;
-            row.updated_at = updated_at;
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (
-            normalized.startsWith(
-              'UPDATE f07_transactional_batches SET deleted_at',
-            )
-          ) {
-            const [
-              deleted_at,
-              status,
-              version,
-              audit_checksum,
-              webhook_hmac,
-              tenant_id,
-              id,
-            ] = params;
-            const row = batches.find(
-              (r) =>
-                r.tenant_id === tenant_id &&
-                r.id === id &&
-                r.deleted_at === null,
-            );
-            if (!row) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            row.deleted_at = deleted_at;
-            row.updated_at = deleted_at;
-            row.status = status;
-            row.version = version;
-            row.audit_checksum = audit_checksum;
-            row.webhook_hmac = webhook_hmac;
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          throw new Error(`Unhandled SQL in mock D1: ${normalized}`);
-        },
+        async first() { return stmt.get(args) ?? null; },
+        async all() { return { success: true, results: stmt.all(args) }; },
+        run() { return { success: true, meta: { changes: Number(stmt.run(args).changes) } }; },
       };
-      return stmt;
+    },
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((stmt) => stmt.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
   };
 }
 
+const syntheticInput = {
+  templateName: 'notice',
+  subjectTemplate: 'Hello',
+  htmlTemplate: '<p>Hello</p>',
+  recipients: [{ email: 'recipient@example.invalid' }],
+};
+
 describe('R25-F07 Transactional Template & Batch API (Layer 2 Unit Suite)', () => {
+  it('rejects missing or whitespace signing configuration', async (t) => {
+    const db = createTestD1(t);
+    for (const secret of ['', ' \t', undefined]) {
+      assert.throws(() => new TransactionalBatchRepository(db, secret), /secret is required/);
+      await assert.rejects(signWebhookPayload('fixture', secret), /secret is required/);
+    }
+    assert.equal(db.count('f07_transactional_batches'), 0);
+  });
+
+  it('deduplicates concurrent submission and records exactly one usage entry', async (t) => {
+    const db = createTestD1(t);
+    const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => repo.createBatch('tenant-a', 'actor', syntheticInput, 'key')),
+    );
+    assert.equal(new Set(results.map(({ batch }) => batch.id)).size, 1);
+    assert.equal(results.filter(({ replayed }) => !replayed).length, 1);
+    assert.equal(db.count('f07_transactional_batches'), 1);
+    assert.equal(db.count('f07_transactional_usage_ledger'), 1);
+  });
+
+  it('rolls back create, update, and cancellation when the audit write fails', async (t) => {
+    const db = createTestD1(t);
+    const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
+    const installFailure = () => db.exec(`CREATE TRIGGER fail_usage BEFORE INSERT ON f07_transactional_usage_ledger
+      BEGIN SELECT RAISE(ABORT, 'fixture ledger unavailable'); END;`);
+    installFailure();
+    await assert.rejects(repo.createBatch('tenant-a', 'actor', syntheticInput, 'key'), /fixture ledger unavailable/);
+    assert.equal(db.count('f07_transactional_batches'), 0);
+    db.exec('DROP TRIGGER fail_usage');
+    const created = await repo.createBatch('tenant-a', 'actor', syntheticInput, 'key');
+    assert.equal(created.replayed, false);
+    installFailure();
+    const { id } = created.batch;
+    await assert.rejects(repo.updateBatch('tenant-a', 'actor', id, { status: 'paused', expectedVersion: 1 }), /fixture ledger unavailable/);
+    await assert.rejects(repo.deleteBatch('tenant-a', 'actor', id), /fixture ledger unavailable/);
+    assert.equal((await repo.getBatch('tenant-a', id)).version, 1);
+    assert.equal(db.count('f07_transactional_usage_ledger'), 1);
+  });
+
+  it('logs only the winning mutation when cancellation and editing race', async (t) => {
+    const db = createTestD1(t);
+    const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
+    const { batch: { id } } = await repo.createBatch('tenant-a', 'actor', syntheticInput, 'key');
+    const results = await Promise.allSettled([
+      repo.updateBatch('tenant-a', 'actor', id, { status: 'paused', expectedVersion: 1 }),
+      repo.deleteBatch('tenant-a', 'actor', id),
+    ]);
+    assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 1);
+    assert.ok(results.find(({ status }) => status === 'rejected').reason instanceof TransactionalConflictError);
+    assert.equal(db.count('f07_transactional_usage_ledger'), 2);
+  });
+
   it('validates create and update payloads with strict bounds', () => {
     const validCreate = validateCreateBatchInput({
       templateName: 'welcome-email',
@@ -348,8 +221,8 @@ describe('R25-F07 Transactional Template & Batch API (Layer 2 Unit Suite)', () =
     );
   });
 
-  it('deduplicates createBatch via idempotencyKey with zero duplicate side effects', async () => {
-    const db = createMockD1Database();
+  it('deduplicates createBatch via idempotencyKey with zero duplicate side effects', async (t) => {
+    const db = createTestD1(t);
     const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
 
     const input = {
@@ -374,8 +247,8 @@ describe('R25-F07 Transactional Template & Batch API (Layer 2 Unit Suite)', () =
     assert.equal(first.batch.version, 1);
     assert.match(first.batch.auditChecksum, /^[0-9a-f]{64}$/);
     assert.match(first.batch.webhookHmac, /^[0-9a-f]{64}$/);
-    assert.equal(db._batches.length, 1);
-    assert.equal(db._ledger.length, 1);
+    assert.equal(db.count('f07_transactional_batches'), 1);
+    assert.equal(db.count('f07_transactional_usage_ledger'), 1);
 
     const replay = await repo.createBatch(
       'tenant-a',
@@ -385,12 +258,12 @@ describe('R25-F07 Transactional Template & Batch API (Layer 2 Unit Suite)', () =
     );
     assert.equal(replay.replayed, true);
     assert.equal(replay.batch.id, first.batch.id);
-    assert.equal(db._batches.length, 1);
-    assert.equal(db._ledger.length, 1);
+    assert.equal(db.count('f07_transactional_batches'), 1);
+    assert.equal(db.count('f07_transactional_usage_ledger'), 1);
   });
 
-  it('enforces optimistic locking (409 Conflict) on updateBatch and soft-delete preserves immutable usage ledger', async () => {
-    const db = createMockD1Database();
+  it('enforces optimistic locking (409 Conflict) on updateBatch and soft-delete preserves immutable usage ledger', async (t) => {
+    const db = createTestD1(t);
     const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
 
     const { batch } = await repo.createBatch('tenant-a', 'actor-1', {
@@ -433,14 +306,16 @@ describe('R25-F07 Transactional Template & Batch API (Layer 2 Unit Suite)', () =
     // Immutable usage ledger preserves creation, update, and deletion events
     const ledgerRows = await repo.listUsageLedger('tenant-a', batch.id);
     assert.equal(ledgerRows.length, 3);
-    assert.equal(ledgerRows[0].action, 'batch.created');
-    assert.equal(ledgerRows[0].recipientCount, 1);
-    assert.equal(ledgerRows[1].action, 'batch.updated');
-    assert.equal(ledgerRows[2].action, 'batch.deleted');
+    const actions = new Map(ledgerRows.map((row) => [row.action, row.recipientCount]));
+    assert.deepEqual(actions, new Map([
+      ['batch.created', 1],
+      ['batch.updated', 1],
+      ['batch.deleted', 0],
+    ]));
   });
 
-  it('enforces strict tenant isolation across get, list, update, delete, and idempotency', async () => {
-    const db = createMockD1Database();
+  it('enforces strict tenant isolation across get, list, update, delete, and idempotency', async (t) => {
+    const db = createTestD1(t);
     const repo = new TransactionalBatchRepository(db, TEST_SIGNING_SECRET);
 
     const { batch: batchA } = await repo.createBatch(

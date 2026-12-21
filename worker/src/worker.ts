@@ -12,6 +12,9 @@ import { api as apiSendMail } from './mails_api/send_mail_api'
 import { api as telegramApi } from './telegram_api'
 import { api as redeemApi } from './redeem_api'
 
+import { R25_F07_ROUTE_BASE } from './core/transactional/transactional_template_batch_api_schema';
+import { serveTransactionalBatchApi } from './core/transactional/transactional_template_batch_api_http';
+
 import i18n from './i18n';
 import { ErrorCode } from './error_codes';
 import { email } from './email';
@@ -107,6 +110,10 @@ app.use('/*', async (c, next) => {
 		if (!getBooleanValue(c.env.ENABLE_WEBHOOK)) {
 			return c.text(msgs.WebhookNotEnabledMsg, 403);
 		}
+	}
+	// The transactional API has its own tenant authorization and no-store errors.
+	if (c.req.path === R25_F07_ROUTE_BASE || c.req.path.startsWith(`${R25_F07_ROUTE_BASE}/`)) {
+		return serveTransactionalBatchApi(c);
 	}
 	if (!c.env.DB) {
 		return c.text(msgs.DBNotAvailableMsg, 400);
