@@ -659,3 +659,31 @@ test("local SQLite search matches Bengali text and excludes documents with no po
   assert.equal(hybrid.totalCandidates, 4);
   assert.deepEqual((await repo.hybridSearch("tenant-search", { ...query, queryText: "unseen" })).results, []);
 });
+
+test("local ranking uses only the newest checkpoint per tenant and index and honors its tombstone", async () => {
+  const { createSqliteD1Database } = await import("../../core/test_d1_helper.mjs");
+  const { readFileSync } = await import("node:fs");
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL("../../../../db/migrations/r25-f14_r24_hybrid_lexical_vector_search_adapter.sql", import.meta.url), "utf8"));
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  const base = { indexName: "inbox", documentId: "same-doc", vector: [1, 0, 0, 0], bodyText: "fixture" };
+  await repo.indexDocument("tenant-a", "fixture", { ...base, title: "Old archived text" });
+  const { record: newest } = await repo.indexDocument("tenant-a", "fixture", { ...base, title: "Replacement text" });
+  await repo.indexDocument("tenant-a", "fixture", { ...base, indexName: "other", title: "Old text in a separate index" });
+  await repo.indexDocument("tenant-b", "fixture", { ...base, title: "Old text in a separate tenant" });
+  const search = (queryText, tenant = "tenant-a", indexName = "inbox") =>
+    repo.hybridSearch(tenant, { queryText, indexName, rrfK: 60, topK: 10 });
+
+  const old = await search("old");
+  assert.equal(old.totalCandidates, 1);
+  assert.equal(old.results.length, 0);
+  assert.equal((await search("replacement")).results[0].id, newest.id);
+  assert.equal((await search("old", "tenant-a", "other")).results.length, 1);
+  assert.equal((await search("old", "tenant-b")).results.length, 1);
+
+  await repo.deleteCheckpoint("tenant-a", "fixture", newest.id);
+  assert.equal((await search("old")).totalCandidates, 0);
+  assert.equal((await search("old")).results.length, 0);
+  const { record: reindexed } = await repo.indexDocument("tenant-a", "fixture", { ...base, title: "Explicit restore" });
+  assert.equal((await search("restore")).results[0].id, reindexed.id);
+});

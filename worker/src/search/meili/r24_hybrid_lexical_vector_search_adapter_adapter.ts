@@ -688,13 +688,22 @@ export class HybridSearchAdapterRepository {
     const bindings = input.indexName === undefined
       ? [scopedTenantId, maxCandidates + 1]
       : [scopedTenantId, input.indexName, maxCandidates + 1];
+    // Pick the newest checkpoint before applying its tombstone, so deleted documents never fall back.
     const result = await this.db.prepare(
       `SELECT id, index_name, document_id,
               CASE WHEN length(CAST(title AS BLOB)) <= 2048 THEN title END AS title,
               CASE WHEN length(CAST(body_text AS BLOB)) <= 131072 THEN body_text END AS body_text,
               CASE WHEN length(CAST(vector_json AS BLOB)) <= 4096 THEN vector_json END AS vector_json
-       FROM f14_search_sync_checkpoints
+       FROM f14_search_sync_checkpoints AS current_checkpoint
        WHERE tenant_id = ?${indexFilter} AND deleted_at IS NULL
+         AND id = (
+           SELECT latest.id FROM f14_search_sync_checkpoints AS latest
+           WHERE latest.tenant_id = current_checkpoint.tenant_id
+             AND latest.index_name = current_checkpoint.index_name
+             AND latest.document_id = current_checkpoint.document_id
+           ORDER BY latest.checkpoint_seq DESC, latest.created_at DESC, latest.id DESC
+           LIMIT 1
+         )
        LIMIT ?`,
     ).bind(...bindings).all<LocalRow>();
     if (!result.success) throw new Error("Local search storage is unavailable.");

@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS f14_search_sync_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_f14_search_tenant_index
     ON f14_search_sync_checkpoints (tenant_id, deleted_at, index_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_f14_search_document_latest
+    ON f14_search_sync_checkpoints (tenant_id, index_name, document_id, checkpoint_seq DESC, created_at DESC, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_f14_search_tenant_idempotency
     ON f14_search_sync_checkpoints (tenant_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
