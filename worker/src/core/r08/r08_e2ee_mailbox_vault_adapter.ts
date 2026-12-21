@@ -401,6 +401,28 @@ export class E2eeMailboxVaultRepository {
     }
   }
 
+  private async readSealReplay(
+    tenantId: string,
+    idempotencyKey: string,
+    started: number,
+  ): Promise<{ entry: VaultEntryRecord; replayed: true } | null> {
+    if (!this.db || this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
+    try {
+      const row = await this.db.prepare(
+        `SELECT id, tenant_id, idempotency_key, mailbox_id, key_id, iv_b64, ciphertext_b64,
+                aad_sha256, status, version, audit_checksum, created_at, updated_at
+         FROM prod_r25_f04_vault_entries
+         WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`,
+      ).bind(tenantId, idempotencyKey).first<D1VaultEntryRow>();
+      if (!row) return null;
+      const entry = hydrateEntryFromD1Row(row);
+      entry.serverLatencyMs = Number((performance.now() - started).toFixed(3));
+      return { entry, replayed: true };
+    } catch {
+      throw unavailableVaultStorage();
+    }
+  }
+
   async sealEntry(
     tenantId: string,
     input: SealVaultEntryWithEnvelopeInput,
@@ -409,26 +431,8 @@ export class E2eeMailboxVaultRepository {
     const idemKey = `${tenantId}::${input.idempotencyKey}`;
 
     if (this.db) {
-      if (this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
-      try {
-        const row = await this.db
-          .prepare(
-            `SELECT id, tenant_id, idempotency_key, mailbox_id, key_id, iv_b64, ciphertext_b64,
-                    aad_sha256, status, version, audit_checksum, created_at, updated_at
-             FROM prod_r25_f04_vault_entries
-             WHERE tenant_id = ?1 AND idempotency_key = ?2
-             LIMIT 1`,
-          )
-          .bind(tenantId, input.idempotencyKey)
-          .first<D1VaultEntryRow>();
-        if (row) {
-          const existing = hydrateEntryFromD1Row(row);
-          existing.serverLatencyMs = Number((performance.now() - started).toFixed(3));
-          return { entry: existing, replayed: true };
-        }
-      } catch {
-        throw unavailableVaultStorage();
-      }
+      const replay = await this.readSealReplay(tenantId, input.idempotencyKey, started);
+      if (replay) return replay;
     }
 
     const existingId = this.db ? undefined : this.idempotencyIndex.get(idemKey);
@@ -501,7 +505,21 @@ export class E2eeMailboxVaultRepository {
       updatedAt: nowIso,
     };
 
-    await this.persistToD1(entry);
+    if (this.db) {
+      try {
+        await this.persistToD1(entry);
+      } catch (error) {
+        // The batch rolled back if another request had already created the
+        // seal. Return only a committed row for the same tenant and key.
+        const replay = await this.readSealReplay(tenantId, input.idempotencyKey, started);
+        if (replay) return replay;
+        throw error;
+      }
+    } else {
+      const winnerId = this.idempotencyIndex.get(idemKey);
+      const winner = winnerId && this.entriesByCompositeKey.get(this.compositeKey(tenantId, winnerId));
+      if (winner) return { entry: { ...winner }, replayed: true };
+    }
     this.entriesByCompositeKey.set(this.compositeKey(tenantId, id), entry);
     this.idempotencyIndex.set(idemKey, id);
     if (!this.db) this.incrementUsage(tenantId, nowIso);

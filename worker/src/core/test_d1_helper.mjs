@@ -2,25 +2,30 @@ import { DatabaseSync } from 'node:sqlite';
 
 export function createSqliteD1Database() {
   const sqlite = new DatabaseSync(':memory:');
+  let queue = Promise.resolve();
   return {
     exec(sql) {
       sqlite.exec(sql);
     },
-    async batch(statements) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) {
-          const result = await statement.run();
-          if (!result.success) throw new Error('fixture batch failed');
-          results.push(result);
+    batch(statements) {
+      const result = queue.then(async () => {
+        sqlite.exec('BEGIN');
+        try {
+          const results = [];
+          for (const statement of statements) {
+            const row = await statement.run();
+            if (!row.success) throw new Error('fixture batch failed');
+            results.push(row);
+          }
+          sqlite.exec('COMMIT');
+          return results;
+        } catch (error) {
+          sqlite.exec('ROLLBACK');
+          throw error;
         }
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) {
-        sqlite.exec('ROLLBACK');
-        throw error;
-      }
+      });
+      queue = result.catch(() => {});
+      return result;
     },
     prepare(sql) {
       return {

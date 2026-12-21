@@ -325,3 +325,31 @@ it('does not fall back to cached vault entries or acknowledge failed rotation an
   assert.equal((await send('DELETE', endpoint)).status, 200);
   assert.equal((await send('DELETE', endpoint)).status, 404);
 });
+
+it('replays concurrent seal requests across repositories without counting twice', async () => {
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
+  const options = {
+    db,
+    masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+    sealSecret: 'independent-test-seal-secret-32-bytes-min',
+  };
+  const left = new E2eeMailboxVaultRepository(options);
+  const right = new E2eeMailboxVaultRepository(options);
+  const input = {
+    idempotencyKey: 'concurrent-fixture', mailboxId: 'fixture',
+    keyId: 'key-1', plaintext: 'Synthetic note',
+  };
+  const results = await Promise.all([
+    left.sealEntry('tenant-a', input),
+    right.sealEntry('tenant-a', input),
+  ]);
+  assert.equal(results[0].entry.id, results[1].entry.id);
+  assert.equal(results.filter(result => result.replayed).length, 1);
+  assert.equal((await left.getUsage('tenant-a')).totalSealedItems, 1);
+  assert.equal((await right.listEntries('tenant-a')).length, 1);
+  const other = await right.sealEntry('tenant-b', input);
+  assert.equal(other.replayed, false);
+  assert.notEqual(other.entry.id, results[0].entry.id);
+  assert.equal((await left.getUsage('tenant-b')).totalSealedItems, 1);
+});
