@@ -260,7 +260,7 @@ export class SensitiveVaultRepository {
           keyMaterial,
           { name: 'HMAC', hash: 'SHA-256' },
           false,
-          ['sign'],
+          ['sign', 'verify'],
         );
       })();
     }
@@ -275,6 +275,34 @@ export class SensitiveVaultRepository {
       utf8ToBytes(payload),
     );
     return bytesToHex(new Uint8Array(signature));
+  }
+
+  private async requireStoredIntegrity(row: VaultLedgerRow): Promise<void> {
+    // Authenticate the original serialized ACL and state before trusting them.
+    const data = utf8ToBytes(buildCanonicalAuditPayload({
+      id: row.id,
+      tenantId: row.tenant_id,
+      vaultLabel: row.vault_label,
+      sensitivityTier: row.sensitivity_tier as SensitivityTier,
+      ciphertextB64: row.ciphertext_b64,
+      ivB64: row.iv_b64,
+      aadSha256: row.aad_sha256,
+      custodianAclJson: row.custodian_acl_json,
+      vaultState: row.vault_state as VaultState,
+      version: row.version,
+      updatedAt: row.updated_at,
+      deletedAt: row.deleted_at,
+    }));
+    if (!/^[0-9a-f]{64}$/.test(row.entry_hmac)) {
+      throw new SensitiveVaultAccessDeniedError('Vault record integrity verification failed');
+    }
+    const signature = new Uint8Array(new ArrayBuffer(32));
+    for (let j = 0; j < signature.length; j += 1) {
+      signature[j] = Number.parseInt(row.entry_hmac.slice(j * 2, j * 2 + 2), 16);
+    }
+    if (!(await crypto.subtle.verify('HMAC', await this.getHmacKey(), signature, data))) {
+      throw new SensitiveVaultAccessDeniedError('Vault record integrity verification failed');
+    }
   }
 
   private async recordUsage(
@@ -332,7 +360,12 @@ export class SensitiveVaultRepository {
         .first<VaultLedgerRow>();
 
       if (existing) {
+        await this.requireStoredIntegrity(existing);
         const record = mapRowToRecord(existing);
+        if (record.deletedAt !== null || record.vaultState !== 'sealed' ||
+            !evaluateZanzibarVaultAccess(record.custodians, normalizedActorId, 'decrypt')) {
+          throw new SensitiveVaultAccessDeniedError('Existing vault entry cannot be replayed');
+        }
         await this.recordUsage(
           normalizedTenantId,
           record.id,
@@ -469,6 +502,7 @@ export class SensitiveVaultRepository {
       );
     }
 
+    await this.requireStoredIntegrity(row);
     const record = mapRowToRecord(row);
 
     if (
@@ -489,7 +523,7 @@ export class SensitiveVaultRepository {
       );
     }
 
-    if (record.vaultState === 'shredded') {
+    if (record.vaultState !== 'sealed') {
       await this.recordUsage(
         normalizedTenantId,
         record.id,
@@ -497,7 +531,7 @@ export class SensitiveVaultRepository {
         startMs,
       );
       throw new SensitiveVaultAccessDeniedError(
-        `Vault entry "${normalizedId}" is shredded and cannot be unsealed`,
+        `Vault entry "${normalizedId}" is not available for unsealing`,
       );
     }
 
@@ -600,6 +634,7 @@ export class SensitiveVaultRepository {
       );
     }
 
+    await this.requireStoredIntegrity(row);
     const existing = mapRowToRecord(row);
 
     if (
@@ -627,6 +662,9 @@ export class SensitiveVaultRepository {
       );
     }
 
+    if (existing.vaultState === 'shredded') {
+      throw new SensitiveVaultAccessDeniedError('A retired vault entry cannot be edited');
+    }
     const nextVaultState: VaultState =
       validated.vaultState ?? existing.vaultState;
     const nextCustodians: CustodianEntry[] =
@@ -722,6 +760,7 @@ export class SensitiveVaultRepository {
       );
     }
 
+    await this.requireStoredIntegrity(row);
     const existing = mapRowToRecord(row);
 
     if (

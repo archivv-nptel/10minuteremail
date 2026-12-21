@@ -248,7 +248,7 @@ describe('R25-F18 Zero-Knowledge E2EE Sensitive Vault Mode', () => {
 
     await assert.rejects(
       () => repo.unsealEntry('tenant-tamper', 'owner-1', sealed2.id),
-      /AAD integrity verification failed/,
+      /integrity verification failed/,
     );
   });
 
@@ -398,4 +398,26 @@ describe('R25-F18 Zero-Knowledge E2EE Sensitive Vault Mode', () => {
       SensitiveVaultNotFoundError,
     );
   });
+});
+
+it('does not unseal quarantined records or report a retired record as a successful seal retry', async () => {
+  const { db } = createTestD1();
+  const repo = new SensitiveVaultRepository(db, 'synthetic-vault-signing-secret-minimum');
+  const input = { vaultLabel: 'fixture-vault', plaintextSecret: 'synthetic note' };
+  const entry = await repo.sealEntry('tenant-a', 'fixture-owner', input, 'fixture-key');
+  await repo.updateEntry('tenant-a', 'fixture-owner', entry.id, { expectedVersion: 1, vaultState: 'quarantined' });
+  await assert.rejects(() => repo.unsealEntry('tenant-a', 'fixture-owner', entry.id), SensitiveVaultAccessDeniedError);
+  await assert.rejects(
+    () => repo.sealEntry('tenant-a', 'fixture-owner', input, 'fixture-key'),
+    SensitiveVaultAccessDeniedError,
+  );
+  const released = await repo.updateEntry('tenant-a', 'fixture-owner', entry.id, {
+    expectedVersion: 2, vaultState: 'sealed',
+  });
+  assert.equal(released.vaultState, 'sealed');
+  await repo.deleteEntry('tenant-a', 'fixture-owner', entry.id);
+  await assert.rejects(
+    () => repo.sealEntry('tenant-a', 'fixture-owner', input, 'fixture-key'),
+    SensitiveVaultAccessDeniedError,
+  );
 });
