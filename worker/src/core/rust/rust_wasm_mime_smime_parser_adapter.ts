@@ -286,6 +286,19 @@ export class MimeSmimeParserRepository {
     return this.degradedTenants.has(tenantId);
   }
 
+  async checkStorageMode(tenantId: string): Promise<'d1' | 'local_fallback'> {
+    if (!this.db || this.isTenantDegraded(tenantId)) return 'local_fallback';
+    try {
+      // Read the migrated table so an uninitialized binding cannot look ready.
+      await this.db.prepare(
+        'SELECT id FROM prod_r25_f02_mime_jobs WHERE tenant_id = ? LIMIT 1',
+      ).bind(tenantId).first();
+      return 'd1';
+    } catch {
+      return 'local_fallback';
+    }
+  }
+
   setTenantDegraded(tenantId: string, degraded: boolean): void {
     if (degraded) {
       this.degradedTenants.add(tenantId);

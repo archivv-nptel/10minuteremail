@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   PROD_AUTH_ERROR_CODES,
@@ -10,6 +11,7 @@ import {
   computeHmacSha256Hex,
   MimeSmimeParserRepository,
 } from './rust_wasm_mime_smime_parser_adapter.ts';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
 import { R25_F02_ROUTE_BASE } from './rust_wasm_mime_smime_parser_schema.ts';
 import { createMimeSmimeParserApp } from './rust_wasm_mime_smime_parser_service.ts';
 
@@ -37,6 +39,31 @@ const SAMPLE_MULTIPART_MIME = [
 ].join('\r\n');
 
 describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)', () => {
+  it('reports healthy D1 only when the tenant storage query succeeds', async () => {
+    const db = createSqliteD1Database();
+    const repo = new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
+    const app = createMimeSmimeParserApp({ repository: repo, authConfig: { signingSecret: AUTH_SECRET } });
+    const check = async (tenantId) => {
+      const token = await signProdAuthToken({ actorId: 'viewer', tenantId, roles: ['viewer'] }, AUTH_SECRET);
+      const response = await app.request(`${R25_F02_ROUTE_BASE}/health`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+
+    const unprovisioned = await check('tenant-a');
+    assert.equal(unprovisioned.status, 'degraded');
+    assert.equal(unprovisioned.storageMode, 'local_fallback');
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+    const ready = await check('tenant-b');
+    assert.equal(ready.status, 'healthy');
+    assert.equal(ready.storageMode, 'd1');
+    repo.setTenantDegraded('tenant-a', true);
+    assert.equal((await check('tenant-a')).status, 'degraded');
+    assert.equal((await check('tenant-b')).status, 'healthy');
+  });
+
   it('parses multipart MIME, verifies HMAC-SHA256 S/MIME seal, replays idempotency key, and enforces optimistic updates', async () => {
     const repo = new MimeSmimeParserRepository({ sealSecret: SEAL_SECRET });
     const app = createMimeSmimeParserApp({
@@ -225,7 +252,7 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
     assert.equal(tamperRes.status, 201);
     assert.equal((await tamperRes.json()).job.smime.verified, false);
 
-    // Per-tenant degraded isolation: degrading tenant-a MUST NOT affect tenant-b
+    // Without a D1 binding neither tenant can be reported as durable.
     repo.setTenantDegraded('tenant-a', true);
     const editorB = await signProdAuthToken(
       { actorId: 'ed-b', tenantId: 'tenant-b', roles: ['viewer'] },
@@ -242,6 +269,7 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
       })
     ).json();
     assert.equal(healthA.status, 'degraded');
-    assert.equal(healthB.status, 'healthy');
+    assert.equal(healthB.status, 'degraded');
+    assert.equal(healthB.storageMode, 'local_fallback');
   });
 });

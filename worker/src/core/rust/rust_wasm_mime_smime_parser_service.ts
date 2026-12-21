@@ -35,12 +35,12 @@ export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Ho
     });
     if (!auth.ok) return auth.response;
 
-    const degraded = repo.isTenantDegraded(auth.principal.tenantId);
+    const storageMode = await repo.checkStorageMode(auth.principal.tenantId);
     return c.json({
       ok: true,
       featureId: R25_F02_FEATURE_ID,
-      status: degraded ? 'degraded' : 'healthy',
-      storageMode: degraded ? 'local_fallback' : 'd1',
+      status: storageMode === 'd1' ? 'healthy' : 'degraded',
+      storageMode,
       serverLatencyMs: Number((performance.now() - started).toFixed(3)),
     });
   });
