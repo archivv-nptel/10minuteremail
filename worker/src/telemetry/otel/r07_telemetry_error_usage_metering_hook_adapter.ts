@@ -210,8 +210,17 @@ export class TelemetrySloRepository {
   private readonly signingSecret: string;
 
   constructor(db: D1Database, signingSecret: string) {
+    if (typeof signingSecret !== 'string' || !signingSecret.trim()) throw new Error('Telemetry signing secret is required.');
     this.db = db;
     this.signingSecret = signingSecret;
+  }
+
+  private async findReplay(tenantId: string, key: string, startedAt: number) {
+    const row = await this.db.prepare(
+      `SELECT ${SELECT_WINDOW_COLUMNS} FROM f11_telemetry_slo_windows WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1`,
+    ).bind(tenantId, key).first<TelemetrySloWindowRow>();
+    if (row?.deleted_at) throw new TelemetryConflictError('Idempotency key belongs to a removed window.');
+    return row ? { record: mapRowToRecord(row), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) } : null;
   }
 
   async ingestWindow(
@@ -227,20 +236,8 @@ export class TelemetrySloRepository {
         : null;
 
     if (normalizedKey !== null) {
-      const existing = await this.db
-        .prepare(
-          `SELECT ${SELECT_WINDOW_COLUMNS} FROM f11_telemetry_slo_windows WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1`,
-        )
-        .bind(tenantId, normalizedKey)
-        .first<TelemetrySloWindowRow>();
-
-      if (existing !== null) {
-        return {
-          record: mapRowToRecord(existing),
-          replayed: true,
-          latencyMs: Math.max(0, Date.now() - startedAt),
-        };
-      }
+      const previous = await this.findReplay(tenantId, normalizedKey, startedAt);
+      if (previous) return previous;
     }
 
     const decision = await evaluateAdaptiveSampling(input);
@@ -273,7 +270,7 @@ export class TelemetrySloRepository {
       `${tenantId}:${input.traceId}:${input.spanName}:${auditChecksum}`,
     );
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f11_telemetry_slo_windows (
           id, tenant_id, idempotency_key, service_name, trace_id, span_name,
@@ -302,16 +299,19 @@ export class TelemetrySloRepository {
         now,
         now,
         null,
-      )
-      .run();
+      );
 
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'ingest',
-      input.latencyMs,
-      now,
-    );
+    try {
+      if (!await this.mutate(insert, tenantId, id, 'ingest', input.latencyMs, now)) {
+        throw new Error('Telemetry window was not stored.');
+      }
+    } catch (err) {
+      if (normalizedKey !== null) {
+        const previous = await this.findReplay(tenantId, normalizedKey, startedAt);
+        if (previous) return previous;
+      }
+      throw err;
+    }
 
     const record: TelemetrySloWindowRecord = {
       id,
@@ -358,7 +358,8 @@ export class TelemetrySloRepository {
       .bind(tenantId, safeLimit)
       .all<TelemetrySloWindowRow>();
 
-    return (result.results ?? []).map(mapRowToRecord);
+    if (!result.success || !result.results) throw new Error('Telemetry storage unavailable.');
+    return result.results.map(mapRowToRecord);
   }
 
   async getWindow(
@@ -427,7 +428,7 @@ export class TelemetrySloRepository {
       `${tenantId}:${existing.trace_id}:${existing.span_name}:${auditChecksum}`,
     );
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f11_telemetry_slo_windows
          SET status = ?, audit_checksum = ?, trace_hmac = ?, version = ?, updated_at = ?
@@ -442,23 +443,11 @@ export class TelemetrySloRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
-
-    const changes = updateResult.meta?.changes ?? 0;
-    if (changes === 0) {
-      throw new TelemetryConflictError(
-        `Concurrent update conflict on telemetry window ${id}`,
       );
-    }
 
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'update',
-      existing.latency_ms,
-      now,
-    );
+    if (!await this.mutate(update, tenantId, id, 'update', existing.latency_ms, now)) {
+      throw new TelemetryConflictError(`Concurrent update conflict on telemetry window ${id}`);
+    }
 
     return {
       ...mapRowToRecord(existing),
@@ -515,11 +504,11 @@ export class TelemetrySloRepository {
       `${tenantId}:${existing.trace_id}:${existing.span_name}:${auditChecksum}`,
     );
 
-    await this.db
+    const remove = this.db
       .prepare(
         `UPDATE f11_telemetry_slo_windows
          SET deleted_at = ?, updated_at = ?, version = ?, audit_checksum = ?, trace_hmac = ?
-         WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`,
+         WHERE tenant_id = ? AND id = ? AND version = ? AND deleted_at IS NULL`,
       )
       .bind(
         now,
@@ -529,16 +518,12 @@ export class TelemetrySloRepository {
         traceHmac,
         tenantId,
         id,
-      )
-      .run();
+        existing.version,
+      );
 
-    await this.appendUsageLedger(
-      tenantId,
-      id,
-      'delete',
-      existing.latency_ms,
-      now,
-    );
+    if (!await this.mutate(remove, tenantId, id, 'delete', existing.latency_ms, now)) {
+      throw new TelemetryConflictError(`Concurrent delete conflict on telemetry window ${id}`);
+    }
 
     return {
       ...mapRowToRecord(existing),
@@ -550,21 +535,17 @@ export class TelemetrySloRepository {
     };
   }
 
-  private async appendUsageLedger(
-    tenantId: string,
-    windowId: string,
-    action: TelemetryUsageLedgerRecord['action'],
-    latencyMs: number,
-    createdAt: string,
-  ): Promise<void> {
-    const ledgerId = crypto.randomUUID();
-    await this.db
-      .prepare(
-        `INSERT INTO f11_telemetry_usage_ledger (
-          id, tenant_id, window_id, action, latency_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(ledgerId, tenantId, windowId, action, latencyMs, createdAt)
-      .run();
+  private async mutate(
+    write: D1PreparedStatement, tenantId: string, windowId: string,
+    action: TelemetryUsageLedgerRecord['action'], latencyMs: number, createdAt: string,
+  ): Promise<boolean> {
+    const entry = this.db.prepare(
+      `INSERT INTO f11_telemetry_usage_ledger (id, tenant_id, window_id, action, latency_ms, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+    ).bind(crypto.randomUUID(), tenantId, windowId, action, latencyMs, createdAt);
+    const [stored, logged] = await this.db.batch([write, entry]);
+    if (!stored?.success || !logged?.success || ![0, 1].includes(stored.meta.changes) ||
+        stored.meta.changes !== logged.meta.changes) throw new Error('Telemetry storage unavailable.');
+    return stored.meta.changes === 1;
   }
 }

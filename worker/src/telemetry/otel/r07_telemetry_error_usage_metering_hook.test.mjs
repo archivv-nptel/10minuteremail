@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 import {
   TelemetryConflictError,
   TelemetryNotFoundError,
@@ -9,209 +11,40 @@ import {
   validateUpdateTelemetryInput,
 } from './r07_telemetry_error_usage_metering_hook_adapter.ts';
 
-function createMockD1() {
-  const windows = [];
-  const ledger = [];
-
-  function cloneRow(row) {
-    return row ? { ...row } : null;
-  }
-
-  const db = {
-    windows,
-    ledger,
+// Run the repository SQL against SQLite, with D1-style ordered transactional batches.
+function createTestD1(context) {
+  const db = new DatabaseSync(':memory:');
+  context.after(() => db.close());
+  db.exec(readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8'));
+  return {
+    fetchAll: (table) => db.prepare(`SELECT * FROM ${table}`).all(),
+    exec: (sql) => db.exec(sql),
+    count: (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,
     prepare(sql) {
-      const normalized = sql.replace(/\s+/g, ' ').trim();
-      let bound = [];
-
-      const statement = {
-        bind(...args) {
-          bound = args;
-          return statement;
+      const stmt = db.prepare(sql);
+      let args = [];
+      return {
+        bind(...values) {
+          args = values;
+          return this;
         },
-        async first() {
-          if (
-            normalized.includes('FROM f11_telemetry_slo_windows') &&
-            normalized.includes('idempotency_key = ?')
-          ) {
-            const [tenantId, idempotencyKey] = bound;
-            const match = windows.find(
-              (r) =>
-                r.tenant_id === tenantId &&
-                r.idempotency_key === idempotencyKey,
-            );
-            return cloneRow(match);
-          }
-
-          if (
-            normalized.includes('FROM f11_telemetry_slo_windows') &&
-            normalized.includes('id = ?') &&
-            normalized.includes('deleted_at IS NULL')
-          ) {
-            const [tenantId, id] = bound;
-            const match = windows.find(
-              (r) =>
-                r.tenant_id === tenantId &&
-                r.id === id &&
-                r.deleted_at === null,
-            );
-            return cloneRow(match);
-          }
-
-          throw new Error(`Unsupported first() query: ${normalized}`);
-        },
-        async all() {
-          if (
-            normalized.includes('FROM f11_telemetry_slo_windows') &&
-            normalized.includes('deleted_at IS NULL') &&
-            normalized.includes('ORDER BY created_at DESC LIMIT ?')
-          ) {
-            const [tenantId, limit] = bound;
-            const filtered = windows
-              .filter((r) => r.tenant_id === tenantId && r.deleted_at === null)
-              .sort((a, b) => b.created_at.localeCompare(a.created_at))
-              .slice(0, limit)
-              .map(cloneRow);
-            return { results: filtered, success: true, meta: {} };
-          }
-
-          throw new Error(`Unsupported all() query: ${normalized}`);
-        },
-        async run() {
-          if (normalized.startsWith('INSERT INTO f11_telemetry_slo_windows')) {
-            const [
-              id,
-              tenant_id,
-              idempotency_key,
-              service_name,
-              trace_id,
-              span_name,
-              latency_ms,
-              error_count,
-              cost_usd,
-              sampled,
-              sampling_reason,
-              slo_burn_rate,
-              status,
-              audit_checksum,
-              trace_hmac,
-              version,
-              created_at,
-              updated_at,
-              deleted_at,
-            ] = bound;
-
-            windows.push({
-              id,
-              tenant_id,
-              idempotency_key,
-              service_name,
-              trace_id,
-              span_name,
-              latency_ms,
-              error_count,
-              cost_usd,
-              sampled,
-              sampling_reason,
-              slo_burn_rate,
-              status,
-              audit_checksum,
-              trace_hmac,
-              version,
-              created_at,
-              updated_at,
-              deleted_at,
-            });
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (normalized.startsWith('INSERT INTO f11_telemetry_usage_ledger')) {
-            const [id, tenant_id, window_id, action, latency_ms, created_at] =
-              bound;
-            ledger.push({
-              id,
-              tenant_id,
-              window_id,
-              action,
-              latency_ms,
-              created_at,
-            });
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (
-            normalized.startsWith('UPDATE f11_telemetry_slo_windows') &&
-            normalized.includes('SET status = ?')
-          ) {
-            const [
-              status,
-              audit_checksum,
-              trace_hmac,
-              nextVersion,
-              updated_at,
-              tenantId,
-              id,
-              expectedVersion,
-            ] = bound;
-
-            const match = windows.find(
-              (r) =>
-                r.tenant_id === tenantId &&
-                r.id === id &&
-                r.version === expectedVersion &&
-                r.deleted_at === null,
-            );
-            if (!match) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            match.status = status;
-            match.audit_checksum = audit_checksum;
-            match.trace_hmac = trace_hmac;
-            match.version = nextVersion;
-            match.updated_at = updated_at;
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          if (
-            normalized.startsWith('UPDATE f11_telemetry_slo_windows') &&
-            normalized.includes('SET deleted_at = ?')
-          ) {
-            const [
-              deleted_at,
-              updated_at,
-              nextVersion,
-              audit_checksum,
-              trace_hmac,
-              tenantId,
-              id,
-            ] = bound;
-
-            const match = windows.find(
-              (r) =>
-                r.tenant_id === tenantId &&
-                r.id === id &&
-                r.deleted_at === null,
-            );
-            if (!match) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            match.deleted_at = deleted_at;
-            match.updated_at = updated_at;
-            match.version = nextVersion;
-            match.audit_checksum = audit_checksum;
-            match.trace_hmac = trace_hmac;
-            return { success: true, meta: { changes: 1 } };
-          }
-
-          throw new Error(`Unsupported run() query: ${normalized}`);
-        },
+        async first() { return stmt.get(...args) ?? null; },
+        async all() { return { success: true, results: stmt.all(...args) }; },
+        run() { return { success: true, meta: { changes: Number(stmt.run(...args).changes) } }; },
       };
-
-      return statement;
+    },
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((stmt) => stmt.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
   };
-
-  return db;
 }
 
 function bytesToHex(bytes) {
@@ -374,8 +207,8 @@ describe('R25-F11 Adaptive Head+Tail Sampling Engine', () => {
 });
 
 describe('R25-F11 TelemetrySloRepository', () => {
-  it('computes verifiable SHA-256 checksum and HMAC-SHA256 trace signature', async () => {
-    const db = createMockD1();
+  it('computes verifiable SHA-256 checksum and HMAC-SHA256 trace signature', async (t) => {
+    const db = createTestD1(t);
     const secret = 'test-signing-secret-r25-f11';
     const repo = new TelemetrySloRepository(db, secret);
 
@@ -418,8 +251,30 @@ describe('R25-F11 TelemetrySloRepository', () => {
     assert.equal(record.traceHmac, bytesToHex(new Uint8Array(expectedSig)));
   });
 
-  it('replays idempotent ingests without duplicating windows or ledger rows', async () => {
-    const db = createMockD1();
+  it('requires signing configuration and commits concurrent ingests exactly once', async (t) => {
+    const db = createTestD1(t);
+    assert.throws(() => new TelemetrySloRepository(db, ''), /required/);
+    assert.throws(() => new TelemetrySloRepository(db, ' \t '), /required/);
+    const repo = new TelemetrySloRepository(db, 'fixture-signing-key');
+    const parsed = validateIngestTelemetryInput({ serviceName: 'fixture-api', traceId: 'fixture-id', spanName: 'fixture', latencyMs: 10 });
+    assert.ok(parsed.ok);
+    const results = await Promise.all(Array.from({ length: 8 }, () => repo.ingestWindow('a', 'fixture', parsed.value, 'same')));
+    assert.equal(new Set(results.map((r) => r.record.id)).size, 1);
+    assert.equal(results.filter((r) => !r.replayed).length, 1);
+    assert.equal(db.count('f11_telemetry_usage_ledger'), 1);
+    db.exec(`CREATE TRIGGER fail_metering BEFORE INSERT ON f11_telemetry_usage_ledger
+      BEGIN SELECT RAISE(ABORT, 'fixture ledger failure'); END;`);
+    await assert.rejects(repo.ingestWindow('a', 'fixture', parsed.value, 'second'), /fixture ledger failure/);
+    const id = results[0].record.id;
+    await assert.rejects(repo.deleteWindow('a', 'fixture', id), /fixture ledger failure/);
+    await assert.rejects(repo.updateWindow('a', 'fixture', id, { expectedVersion: 1, status: 'resolved' }), /fixture ledger failure/);
+    assert.equal((await repo.getWindow('a', id)).version, 1);
+    assert.equal(db.count('f11_telemetry_slo_windows'), 1);
+    assert.equal(db.count('f11_telemetry_usage_ledger'), 1);
+  });
+
+  it('replays idempotent ingests without duplicating windows or ledger rows', async (t) => {
+    const db = createTestD1(t);
     const repo = new TelemetrySloRepository(db, 'secret-1');
     const input = validateIngestTelemetryInput({
       serviceName: 'mail-api',
@@ -446,12 +301,12 @@ describe('R25-F11 TelemetrySloRepository', () => {
     assert.equal(first.replayed, false);
     assert.equal(second.replayed, true);
     assert.equal(second.record.id, first.record.id);
-    assert.equal(db.windows.length, 1);
-    assert.equal(db.ledger.length, 1);
+    assert.equal(db.count('f11_telemetry_slo_windows'), 1);
+    assert.equal(db.count('f11_telemetry_usage_ledger'), 1);
   });
 
-  it('enforces optimistic locking (409) and not-found (404) on updates', async () => {
-    const db = createMockD1();
+  it('enforces optimistic locking (409) and not-found (404) on updates', async (t) => {
+    const db = createTestD1(t);
     const repo = new TelemetrySloRepository(db, 'secret-2');
     const input = validateIngestTelemetryInput({
       serviceName: 'mail-api',
@@ -494,8 +349,8 @@ describe('R25-F11 TelemetrySloRepository', () => {
     );
   });
 
-  it('soft-deletes windows while preserving the immutable usage ledger', async () => {
-    const db = createMockD1();
+  it('soft-deletes windows while preserving the immutable usage ledger', async (t) => {
+    const db = createTestD1(t);
     const repo = new TelemetrySloRepository(db, 'secret-3');
     const input = validateIngestTelemetryInput({
       serviceName: 'mail-api',
@@ -521,15 +376,15 @@ describe('R25-F11 TelemetrySloRepository', () => {
     assert.equal(await repo.getWindow('tenant-a', record.id), null);
     assert.deepEqual(await repo.listWindows('tenant-a'), []);
 
-    assert.equal(db.ledger.length, 3);
+    assert.equal(db.count('f11_telemetry_usage_ledger'), 3);
     assert.deepEqual(
-      db.ledger.map((entry) => entry.action),
-      ['ingest', 'update', 'delete'],
+      db.fetchAll('f11_telemetry_usage_ledger').map((entry) => entry.action).sort(),
+      ['delete', 'ingest', 'update'],
     );
   });
 
-  it('enforces strict tenant isolation across reads, updates, and deletes', async () => {
-    const db = createMockD1();
+  it('enforces strict tenant isolation across reads, updates, and deletes', async (t) => {
+    const db = createTestD1(t);
     const repo = new TelemetrySloRepository(db, 'secret-4');
     const input = validateIngestTelemetryInput({
       serviceName: 'mail-api',

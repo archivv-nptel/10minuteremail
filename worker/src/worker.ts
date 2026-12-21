@@ -10,6 +10,7 @@ import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
 import { api as apiSendMail } from './mails_api/send_mail_api'
 import { api as telegramApi } from './telegram_api'
+import { R25_F11_ROUTE_BASE, serveLocalTelemetry } from './telemetry/otel/r07_telemetry_error_usage_metering_hook_http';
 import { api as redeemApi } from './redeem_api'
 
 import i18n from './i18n';
@@ -177,6 +178,7 @@ app.use('/api/*', async (c, next) => {
 	}
 
 	try {
+		if (c.req.path.startsWith(`${R25_F11_ROUTE_BASE}/`)) return serveLocalTelemetry(c);
 		return await addressJwtAuth(c, next);
 	} catch (e) {
 		console.warn(e);
