@@ -6,6 +6,8 @@ import { addressJwtAuth } from './address_auth';
 import { api as commonApi } from './commom_api';
 import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
+import { R25_F09_ROUTE_BASE } from './auth/rebac/r22_authzed_rebac_tenant_isolation_schema';
+import { serveRebacApi } from './auth/rebac/r22_authzed_rebac_tenant_isolation_http';
 import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
 import { api as apiSendMail } from './mails_api/send_mail_api'
@@ -160,6 +162,8 @@ const checkoutUserRolePayload = async (
 
 // api auth
 app.use('/api/*', async (c, next) => {
+	if (c.req.path.startsWith(`${R25_F09_ROUTE_BASE}/`)) return serveRebacApi(c);
+
 	if (c.req.path.startsWith("/api/new_address")) {
 		await checkUserPayload(c);
 		await next();
