@@ -3,7 +3,7 @@
  *
  * Implements:
  * - Deterministic JMAP state-token <-> IMAP UIDVALIDITY/HIGHESTMODSEQ translation
- * - Hard isolate CPU/RAM quota enforcement
+ * - Validation of requested CPU/RAM limits (not runtime quota enforcement)
  * - WebCrypto SHA-256 audit checksums and HMAC-SHA256 session signatures
  */
 import type {
@@ -127,7 +127,6 @@ export function translateImapToJmapState(
 
 export function translateJmapToImapState(
   jmapStateToken: string,
-  fallbackUidValidity?: number,
 ): JmapImapStateCursor {
   const trimmed = jmapStateToken.trim();
   if (trimmed.length === 0) {
@@ -148,25 +147,7 @@ export function translateJmapToImapState(
     return translateImapToJmapState(uidValidity, highestModseq);
   }
 
-  let uidAcc = 1;
-  let modAcc = 0;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    uidAcc = (uidAcc * 31 + code) % 0x7fffffff;
-    modAcc = (modAcc * 17 + code + i) % 0x3fffffff;
-  }
-
-  const uidValidity =
-    fallbackUidValidity !== undefined &&
-    Number.isInteger(fallbackUidValidity) &&
-    fallbackUidValidity >= 1 &&
-    fallbackUidValidity <= MAX_UINT32
-      ? fallbackUidValidity
-      : uidAcc === 0
-        ? 1
-        : uidAcc;
-
-  return translateImapToJmapState(uidValidity, modAcc);
+  throw new RangeError('Unsupported bridge cursor; opaque server state requires a real protocol mapping.');
 }
 
 export function enforceIsolateQuotas(

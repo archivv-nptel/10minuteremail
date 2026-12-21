@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 import {
   JmapBridgeConflictError,
   JmapBridgeNotFoundError,
@@ -20,218 +22,75 @@ import {
 
 const SIGNING_SECRET = 'r25-f08-edge-bridge-test-hmac-secret-2026';
 
-function createMockD1Database() {
-  const sessions = new Map();
-  const ledger = [];
-
+// Run the repository SQL against SQLite, with D1-style ordered transactional batches.
+function createTestD1(context) {
+  const db = new DatabaseSync(':memory:');
+  context.after(() => db.close());
+  db.exec(readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8'));
   return {
-    sessions,
-    ledger,
+    exec: (sql) => db.exec(sql),
+    count: (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,
     prepare(sql) {
-      const normalizedSql = sql.replace(/\s+/g, ' ').trim();
-      let boundArgs = [];
-
-      const statement = {
-        bind(...args) {
-          boundArgs = args;
-          return statement;
+      const stmt = db.prepare(sql);
+      let args = {};
+      return {
+        bind(...values) {
+          args = Object.fromEntries(values.map((value, index) => [`?${index + 1}`, value]));
+          return this;
         },
-
-        async first() {
-          if (
-            normalizedSql.includes('FROM f08_jmap_imap_sessions') &&
-            normalizedSql.includes('idempotency_key = ?2')
-          ) {
-            const [tenantId, idemKey] = boundArgs;
-            for (const row of sessions.values()) {
-              if (
-                row.tenant_id === tenantId &&
-                row.idempotency_key === idemKey &&
-                row.deleted_at === null
-              ) {
-                return { ...row };
-              }
-            }
-            return null;
-          }
-
-          if (
-            normalizedSql.includes('FROM f08_jmap_imap_sessions') &&
-            normalizedSql.includes('id = ?2')
-          ) {
-            const [tenantId, id] = boundArgs;
-            const row = sessions.get(`${tenantId}::${id}`);
-            if (!row || row.deleted_at !== null) {
-              return null;
-            }
-            return { ...row };
-          }
-
-          return null;
-        },
-
-        async all() {
-          if (normalizedSql.includes('FROM f08_jmap_imap_sessions')) {
-            const [tenantId, limit] = boundArgs;
-            const rows = [];
-            for (const row of sessions.values()) {
-              if (row.tenant_id === tenantId && row.deleted_at === null) {
-                rows.push({ ...row });
-              }
-            }
-            rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
-            return {
-              success: true,
-              results: rows.slice(0, limit ?? rows.length),
-              meta: { changes: 0 },
-            };
-          }
-
-          if (normalizedSql.includes('FROM f08_jmap_usage_ledger')) {
-            const [tenantId, sessionId] = boundArgs;
-            const rows = ledger
-              .filter(
-                (entry) =>
-                  entry.tenant_id === tenantId &&
-                  (sessionId === undefined || entry.session_id === sessionId),
-              )
-              .map((entry) => ({ ...entry }));
-            return {
-              success: true,
-              results: rows,
-              meta: { changes: 0 },
-            };
-          }
-
-          return { success: true, results: [], meta: { changes: 0 } };
-        },
-
-        async run() {
-          if (normalizedSql.startsWith('INSERT INTO f08_jmap_imap_sessions')) {
-            const [
-              id,
-              tenant_id,
-              idempotency_key,
-              protocol,
-              account_id,
-              capabilities_json,
-              imap_uid_validity,
-              highest_modseq,
-              cpu_quota_ms,
-              ram_quota_mb,
-              status,
-              audit_checksum,
-              session_hmac,
-              version,
-              created_at,
-              updated_at,
-            ] = boundArgs;
-            sessions.set(`${tenant_id}::${id}`, {
-              id,
-              tenant_id,
-              idempotency_key,
-              protocol,
-              account_id,
-              capabilities_json,
-              imap_uid_validity,
-              highest_modseq,
-              cpu_quota_ms,
-              ram_quota_mb,
-              status,
-              audit_checksum,
-              session_hmac,
-              version,
-              created_at,
-              updated_at,
-              deleted_at: null,
-            });
-            return { success: true, results: [], meta: { changes: 1 } };
-          }
-
-          if (normalizedSql.startsWith('INSERT INTO f08_jmap_usage_ledger')) {
-            const [
-              id,
-              tenant_id,
-              session_id,
-              action,
-              latency_ms,
-              created_at,
-            ] = boundArgs;
-            ledger.push({
-              id,
-              tenant_id,
-              session_id,
-              action,
-              latency_ms,
-              created_at,
-            });
-            return { success: true, results: [], meta: { changes: 1 } };
-          }
-
-          if (
-            normalizedSql.startsWith('UPDATE f08_jmap_imap_sessions') &&
-            normalizedSql.includes('SET deleted_at = ?1')
-          ) {
-            const [deleted_at, updated_at, tenant_id, id] = boundArgs;
-            const key = `${tenant_id}::${id}`;
-            const row = sessions.get(key);
-            if (!row || row.deleted_at !== null) {
-              return { success: true, results: [], meta: { changes: 0 } };
-            }
-            sessions.set(key, { ...row, deleted_at, updated_at });
-            return { success: true, results: [], meta: { changes: 1 } };
-          }
-
-          if (
-            normalizedSql.startsWith('UPDATE f08_jmap_imap_sessions') &&
-            normalizedSql.includes('version = ?11')
-          ) {
-            const [
-              status,
-              highest_modseq,
-              cpu_quota_ms,
-              ram_quota_mb,
-              audit_checksum,
-              session_hmac,
-              version,
-              updated_at,
-              tenant_id,
-              id,
-              expectedVersion,
-            ] = boundArgs;
-            const key = `${tenant_id}::${id}`;
-            const row = sessions.get(key);
-            if (
-              !row ||
-              row.deleted_at !== null ||
-              row.version !== expectedVersion
-            ) {
-              return { success: true, results: [], meta: { changes: 0 } };
-            }
-            sessions.set(key, {
-              ...row,
-              status,
-              highest_modseq,
-              cpu_quota_ms,
-              ram_quota_mb,
-              audit_checksum,
-              session_hmac,
-              version,
-              updated_at,
-            });
-            return { success: true, results: [], meta: { changes: 1 } };
-          }
-
-          return { success: true, results: [], meta: { changes: 0 } };
-        },
+        async first() { return stmt.get(args) ?? null; },
+        async all() { return { success: true, results: stmt.all(args) }; },
+        run() { return { success: true, meta: { changes: Number(stmt.run(args).changes) } }; },
       };
-
-      return statement;
+    },
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((stmt) => stmt.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
   };
 }
 
 describe('R25-F08 JMAP/IMAP Edge Bridge Protocol (Layer 2 Unit Suite)', () => {
+  it('persists one session and one usage for concurrent retries; a deleted key cannot reopen it', async (t) => {
+    const db = createTestD1(t);
+    const repo = new JmapImapBridgeRepository(db, SIGNING_SECRET);
+    const input = { protocol: 'imap', accountId: 'fixture', capabilities: ['imap4rev2'], cpuQuotaMs: 50, ramQuotaMb: 64 };
+    const results = await Promise.all(Array.from({ length: 8 }, () => repo.createSession('a', 'fixture', input, 'retry')));
+    const id = results[0].session.id;
+    assert.ok(results.every((r) => r.session.id === id));
+    assert.equal(results.filter((r) => !r.replayed).length, 1);
+    assert.equal(db.count('f08_jmap_usage_ledger'), 1);
+    await repo.deleteSession('a', 'fixture', id);
+    await assert.rejects(repo.createSession('a', 'fixture', input, 'retry'), JmapBridgeConflictError);
+    assert.equal(db.count('f08_jmap_usage_ledger'), 2);
+  });
+
+  it('rolls back all mutations if usage persistence fails and rejects cursor regression', async (t) => {
+    const db = createTestD1(t);
+    const repo = new JmapImapBridgeRepository(db, SIGNING_SECRET);
+    const input = { protocol: 'imap', accountId: 'fixture', capabilities: ['imap4rev2'], cpuQuotaMs: 50, ramQuotaMb: 64 };
+    const failUsage = () => db.exec(`CREATE TRIGGER fail_usage BEFORE INSERT ON f08_jmap_usage_ledger
+      BEGIN SELECT RAISE(ABORT, 'fixture usage failure'); END;`);
+    failUsage();
+    await assert.rejects(repo.createSession('a', 'fixture', input, 'retry'), /fixture usage failure/);
+    assert.equal(db.count('f08_jmap_imap_sessions'), 0);
+    db.exec('DROP TRIGGER fail_usage');
+    const { session: { id } } = await repo.createSession('a', 'fixture', input, 'retry');
+    await assert.rejects(repo.updateSession('a', 'fixture', id, { expectedVersion: 1, highestModseq: 0 }), /cannot move backwards/);
+    failUsage();
+    await assert.rejects(repo.updateSession('a', 'fixture', id, { expectedVersion: 1, status: 'suspended' }), /fixture usage failure/);
+    await assert.rejects(repo.deleteSession('a', 'fixture', id), /fixture usage failure/);
+    assert.equal((await repo.getSession('a', id)).version, 1);
+    assert.equal(db.count('f08_jmap_usage_ledger'), 1);
+  });
+
   it('validates allowed JMAP/IMAP capabilities with default quotas and rejects invalid capabilities', () => {
     const valid = validateCreateBridgeSessionInput({
       protocol: 'dual',
@@ -283,14 +142,12 @@ describe('R25-F08 JMAP/IMAP Edge Bridge Protocol (Layer 2 Unit Suite)', () => {
     const roundTrip = translateJmapToImapState(fromImap.jmapStateToken);
     assert.deepEqual(roundTrip, fromImap);
 
-    const opaqueA = translateJmapToImapState('opaque-jmap-state-xyz', 554433);
-    const opaqueB = translateJmapToImapState('opaque-jmap-state-xyz', 554433);
-    assert.deepEqual(opaqueA, opaqueB);
-    assert.equal(opaqueA.uidValidity, 554433);
-    assert.ok(opaqueA.highestModseq >= 0);
+    assert.deepEqual(translateJmapToImapState(fromImap.imapCursor), fromImap);
+    assert.throws(() => translateJmapToImapState('opaque-jmap-state-xyz'), /Unsupported bridge cursor/);
+    assert.throws(() => translateJmapToImapState('jmap:u1:m9007199254740992'), RangeError);
   });
 
-  it('enforces strict isolate CPU (5-500ms) and RAM (16-512MB) quota bounds', () => {
+  it('validates requested CPU (5-500ms) and RAM (16-512MB) quota bounds', () => {
     assert.equal(enforceIsolateQuotas(5, 16).ok, true);
     assert.equal(enforceIsolateQuotas(500, 512).ok, true);
     assert.equal(enforceIsolateQuotas(4, 64).ok, false);
@@ -340,8 +197,8 @@ describe('R25-F08 JMAP/IMAP Edge Bridge Protocol (Layer 2 Unit Suite)', () => {
     assert.notEqual(sig1.sessionHmac, sigOtherSecret.sessionHmac);
   });
 
-  it('supports idempotency replay, optimistic lock 409, soft-delete + immutable ledger, and tenant isolation', async () => {
-    const db = createMockD1Database();
+  it('supports idempotency replay, optimistic lock 409, soft-delete + immutable ledger, and tenant isolation', async (t) => {
+    const db = createTestD1(t);
     const repo = new JmapImapBridgeRepository(db, SIGNING_SECRET);
 
     const parsedCreate = validateCreateBridgeSessionInput({
@@ -452,11 +309,11 @@ describe('R25-F08 JMAP/IMAP Edge Bridge Protocol (Layer 2 Unit Suite)', () => {
       false,
     );
 
-    // Verify immutable ledger kept all 4 events for tenant-a (create, replay, update, delete)
+    // Verify immutable ledger kept only the three persisted mutations
     const ledgerA = await repo.listLedgerEntries('tenant-a', first.session.id);
     assert.deepEqual(
-      ledgerA.map((entry) => entry.action),
-      ['create', 'replay', 'update', 'delete'],
+      ledgerA.map((entry) => entry.action).sort(),
+      ['create', 'delete', 'update'],
     );
     assert.equal((await repo.listSessions('tenant-b')).length, 1);
   });

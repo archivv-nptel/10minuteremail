@@ -184,22 +184,40 @@ export class JmapImapBridgeRepository {
     this.signingSecret = signingSecret;
   }
 
-  private async appendLedger(
+  private ledgerStatement(
     tenantId: string,
     sessionId: string,
     action: string,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
+  ): D1PreparedStatement {
     const ledgerId = `f08_ldg_${crypto.randomUUID()}`;
-    await this.db
+    return this.db
       .prepare(
         `INSERT INTO f08_jmap_usage_ledger
          (id, tenant_id, session_id, action, latency_ms, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE changes() = 1`,
       )
-      .bind(ledgerId, tenantId, sessionId, action, latencyMs, createdAt)
-      .run();
+      .bind(ledgerId, tenantId, sessionId, action, latencyMs, createdAt);
+  }
+
+  private async mutate(write: D1PreparedStatement, audit: D1PreparedStatement): Promise<boolean> {
+    // D1 runs this batch in one transaction. A stale update does not create a ledger row.
+    const [result, usage] = await this.db.batch([write, audit]);
+    if (!result?.success || !usage?.success || ![0, 1].includes(result.meta.changes) ||
+        result.meta.changes !== usage.meta.changes) {
+      throw new Error('Bridge session persistence returned an unexpected result.');
+    }
+    return result.meta.changes === 1;
+  }
+
+  private async findReplay(tenantId: string, key: string) {
+    const row = await this.db.prepare(
+      `SELECT ${SESSION_SELECT_COLUMNS}
+       FROM f08_jmap_imap_sessions WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`,
+    ).bind(tenantId, key).first<D1SessionRow>();
+    if (row?.deleted_at) throw new JmapBridgeConflictError('Idempotency key belongs to a removed session.');
+    return row ? { session: mapSessionRow(row), replayed: true as const } : null;
   }
 
   async createSession(
@@ -223,27 +241,8 @@ export class JmapImapBridgeRepository {
         : null;
 
     if (normalizedIdemKey !== null) {
-      const existing = await this.db
-        .prepare(
-          `SELECT ${SESSION_SELECT_COLUMNS}
-           FROM f08_jmap_imap_sessions
-           WHERE tenant_id = ?1 AND idempotency_key = ?2 AND deleted_at IS NULL
-           LIMIT 1`,
-        )
-        .bind(safeTenantId, normalizedIdemKey)
-        .first<D1SessionRow>();
-
-      if (existing) {
-        const latencyMs = Number((performance.now() - started).toFixed(3));
-        await this.appendLedger(
-          safeTenantId,
-          existing.id,
-          'replay',
-          latencyMs,
-          new Date().toISOString(),
-        );
-        return { session: mapSessionRow(existing), replayed: true };
-      }
+      const replay = await this.findReplay(safeTenantId, normalizedIdemKey);
+      if (replay) return replay;
     }
 
     const id = `f08_sess_${crypto.randomUUID()}`;
@@ -275,7 +274,7 @@ export class JmapImapBridgeRepository {
 
     const capabilitiesJson = JSON.stringify(input.capabilities);
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f08_jmap_imap_sessions
          (id, tenant_id, idempotency_key, protocol, account_id, capabilities_json,
@@ -300,11 +299,20 @@ export class JmapImapBridgeRepository {
         version,
         nowIso,
         nowIso,
-      )
-      .run();
+      );
 
     const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendLedger(safeTenantId, id, 'create', latencyMs, nowIso);
+    try {
+      if (!await this.mutate(insert, this.ledgerStatement(safeTenantId, id, 'create', latencyMs, nowIso))) {
+        throw new Error('Bridge session was not stored.');
+      }
+    } catch (error) {
+      if (normalizedIdemKey !== null) {
+        const replay = await this.findReplay(safeTenantId, normalizedIdemKey);
+        if (replay) return replay;
+      }
+      throw error;
+    }
 
     const session: BridgeSessionRecord = {
       id,
@@ -396,6 +404,9 @@ export class JmapImapBridgeRepository {
 
     const nextStatus = input.status ?? existing.status;
     const nextHighestModseq = input.highestModseq ?? existing.highestModseq;
+    if (nextHighestModseq < existing.highestModseq || !Number.isSafeInteger(nextHighestModseq)) {
+      throw new JmapBridgeValidationError('F08_NON_MONOTONIC_CURSOR', 'Highest modseq cannot move backwards or exceed the supported integer range.');
+    }
     const nextCpuQuotaMs = input.cpuQuotaMs ?? existing.cpuQuotaMs;
     const nextRamQuotaMb = input.ramQuotaMb ?? existing.ramQuotaMb;
 
@@ -424,7 +435,7 @@ export class JmapImapBridgeRepository {
       this.signingSecret,
     );
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f08_jmap_imap_sessions
          SET status = ?1,
@@ -449,18 +460,14 @@ export class JmapImapBridgeRepository {
         safeTenantId,
         safeId,
         input.expectedVersion,
-      )
-      .run();
+      );
 
-    const changes = updateResult.meta?.changes ?? 0;
-    if (changes === 0) {
+    const latencyMs = Number((performance.now() - started).toFixed(3));
+    if (!await this.mutate(update, this.ledgerStatement(safeTenantId, safeId, 'update', latencyMs, nowIso))) {
       throw new JmapBridgeConflictError(
         `Concurrent update conflict on session "${safeId}" at version ${String(input.expectedVersion)}.`,
       );
     }
-
-    const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendLedger(safeTenantId, safeId, 'update', latencyMs, nowIso);
 
     return {
       ...existing,
@@ -486,24 +493,16 @@ export class JmapImapBridgeRepository {
     const safeId = assertNonEmptyIdentifier(id, 'id');
 
     const nowIso = new Date().toISOString();
-    const deleteResult = await this.db
+    const remove = this.db
       .prepare(
         `UPDATE f08_jmap_imap_sessions
          SET deleted_at = ?1, updated_at = ?2
          WHERE tenant_id = ?3 AND id = ?4 AND deleted_at IS NULL`,
       )
-      .bind(nowIso, nowIso, safeTenantId, safeId)
-      .run();
+      .bind(nowIso, nowIso, safeTenantId, safeId);
 
-    const changes = deleteResult.meta?.changes ?? 0;
-    if (changes === 0) {
-      return false;
-    }
-
-    // Immutable ledger: never delete ledger rows; append delete audit event
     const latencyMs = Number((performance.now() - started).toFixed(3));
-    await this.appendLedger(safeTenantId, safeId, 'delete', latencyMs, nowIso);
-    return true;
+    return this.mutate(remove, this.ledgerStatement(safeTenantId, safeId, 'delete', latencyMs, nowIso));
   }
 
   async listLedgerEntries(
