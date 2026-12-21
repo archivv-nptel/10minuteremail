@@ -28,7 +28,8 @@ configured. A send attempt that errors or times out is never retried through
 another provider; delivery might already have been accepted.
 
 Set `ENABLE_R25_F01_DISPATCH_DAG=true` to additionally require a bounded
-dispatch path for matched routes. A single ingress can traverse filter nodes
+dispatch path for matched routes. Strict dispatch caps each stored graph at 128 nodes, 512 edges, and 131,072
+UTF-16 code units before validation. A single ingress can traverse filter nodes
 to a terminal pool-dispatch node. Conditions are limited to `always`, `inbound`,
 and `outbound` (empty means always); lower priority numbers win and tied
 preferred edges are rejected. Rewrite, egress, arbitrary expressions,

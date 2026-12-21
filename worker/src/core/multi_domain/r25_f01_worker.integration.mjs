@@ -90,6 +90,11 @@ test('bundled Worker gates router registration, auth and durable reads', async (
   ).bind(JSON.stringify(dagRules), 'in').run();
   // The earlier fixture has no executable graph. Strict mode rejects it before storing.
   await assert.rejects(deliver('box@owned.test'), /Invalid route dispatch graph/);
+  await updateGraph({
+    nodes: [{ id: 'start', type: 'ingress' }, { id: 'end', type: 'pool_dispatch' }],
+    edges: Array.from({ length: 513 }, (_, priority) => ({ from: 'start', to: 'end', priority })),
+  });
+  await assert.rejects(deliver('box@owned.test'), /Route dispatch graph is too large/);
   assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 1);
   await updateGraph({
     nodes: [{ id: 'start', type: 'ingress' }, { id: 'end', type: 'pool_dispatch' }],
