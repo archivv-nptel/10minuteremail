@@ -318,19 +318,20 @@ export class HybridSearchAdapterRepository {
     }
   }
 
-  private async recordUsage(
+  private usageStatement(
     tenantId: string,
     checkpointId: string | null,
     action: SearchUsageAction,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
+    onlyAfterMutation = false,
+  ): D1PreparedStatement {
     const ledgerId = crypto.randomUUID();
-    await this.db
+    return this.db
       .prepare(
         `INSERT INTO f14_search_usage_ledger (
           id, tenant_id, checkpoint_id, action, latency_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        ) SELECT ?, ?, ?, ?, ?, ? ${onlyAfterMutation ? "WHERE changes() = 1" : ""}`,
       )
       .bind(
         ledgerId,
@@ -339,8 +340,7 @@ export class HybridSearchAdapterRepository {
         action,
         Math.max(0, Math.round(latencyMs)),
         createdAt,
-      )
-      .run();
+      );
   }
 
   async indexDocument(
@@ -357,28 +357,6 @@ export class HybridSearchAdapterRepository {
       typeof idempotencyKey === "string" && idempotencyKey.trim().length > 0
         ? idempotencyKey.trim()
         : null;
-
-    if (normalizedKey !== null) {
-      const existing = await this.db
-        .prepare(
-          `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
-                  vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
-                  version, created_at, updated_at, deleted_at
-           FROM f14_search_sync_checkpoints
-           WHERE tenant_id = ? AND idempotency_key = ?
-           LIMIT 1`,
-        )
-        .bind(scopedTenantId, normalizedKey)
-        .first<SearchSyncCheckpointRow>();
-
-      if (existing !== null) {
-        return {
-          record: mapCheckpointRow(existing),
-          replayed: true,
-          latencyMs: Math.max(0, Date.now() - startedAt),
-        };
-      }
-    }
 
     const normalizedVector = normalizeUnitVector(input.vector);
     if (normalizedVector === null) {
@@ -427,13 +405,14 @@ export class HybridSearchAdapterRepository {
       }),
     );
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f14_search_sync_checkpoints (
           id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
           vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
           version, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
       )
       .bind(
         id,
@@ -451,11 +430,35 @@ export class HybridSearchAdapterRepository {
         version,
         now,
         now,
-      )
-      .run();
-
+      );
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.recordUsage(scopedTenantId, id, "index", latencyMs, now);
+    const [inserted] = await this.db.batch([
+      insert, this.usageStatement(scopedTenantId, id, "index", latencyMs, now, true),
+    ]);
+    if (inserted.meta.changes === 0) {
+      const existing = await this.db
+        .prepare(
+          `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
+                  vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
+                  version, created_at, updated_at, deleted_at
+           FROM f14_search_sync_checkpoints
+           WHERE tenant_id = ? AND idempotency_key = ?
+           LIMIT 1`,
+        )
+        .bind(scopedTenantId, normalizedKey)
+        .first<SearchSyncCheckpointRow>();
+
+      if (
+        !existing || existing.deleted_at !== null || existing.version !== 1 ||
+        existing.index_name !== input.indexName || existing.document_id !== input.documentId ||
+        existing.title !== input.title || existing.body_text !== input.bodyText ||
+        existing.vector_json !== vectorJson
+      ) {
+        throw new HybridSearchConflictError(existing?.id ?? id, 1, existing?.version ?? null,
+          "Idempotency key has already been used for a different or superseded checkpoint.");
+      }
+      return { record: mapCheckpointRow(existing), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
+    }
 
     return {
       record: {
@@ -585,7 +588,7 @@ export class HybridSearchAdapterRepository {
       }),
     );
 
-    const updateResult = await this.db
+    const mutation = this.db
       .prepare(
         `UPDATE f14_search_sync_checkpoints
          SET title = ?, body_text = ?, sync_state = ?, audit_checksum = ?,
@@ -603,8 +606,11 @@ export class HybridSearchAdapterRepository {
         scopedTenantId,
         checkpointId,
         input.expectedVersion,
-      )
-      .run();
+      );
+    const [updateResult] = await this.db.batch([
+      mutation,
+      this.usageStatement(scopedTenantId, checkpointId, "update", Math.max(0, Date.now() - startedAt), now, true),
+    ]);
 
     const changed = Number(updateResult.meta?.changes ?? 0);
     if (changed === 0) {
@@ -614,9 +620,6 @@ export class HybridSearchAdapterRepository {
         null,
       );
     }
-
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.recordUsage(scopedTenantId, checkpointId, "update", latencyMs, now);
 
     return {
       ...existing,
@@ -646,22 +649,22 @@ export class HybridSearchAdapterRepository {
     }
 
     const now = new Date().toISOString();
-    const deleteResult = await this.db
+    const mutation = this.db
       .prepare(
         `UPDATE f14_search_sync_checkpoints
          SET deleted_at = ?, updated_at = ?
          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`,
       )
-      .bind(now, now, scopedTenantId, checkpointId)
-      .run();
+      .bind(now, now, scopedTenantId, checkpointId);
+    const [deleteResult] = await this.db.batch([
+      mutation,
+      this.usageStatement(scopedTenantId, checkpointId, "delete", Math.max(0, Date.now() - startedAt), now, true),
+    ]);
 
     const changed = Number(deleteResult.meta?.changes ?? 0);
     if (changed === 0) {
       throw new HybridSearchNotFoundError(checkpointId);
     }
-
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.recordUsage(scopedTenantId, checkpointId, "delete", latencyMs, now);
 
     return {
       deleted: true,
@@ -737,7 +740,7 @@ export class HybridSearchAdapterRepository {
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
     const now = new Date().toISOString();
-    await this.recordUsage(scopedTenantId, null, "search", latencyMs, now);
+    await this.usageStatement(scopedTenantId, null, "search", latencyMs, now).run();
 
     return {
       tenantId: scopedTenantId,

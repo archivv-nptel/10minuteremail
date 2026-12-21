@@ -12,242 +12,7 @@ import {
   verifyCheckpointIntegrity,
 } from "./r24_hybrid_lexical_vector_search_adapter_adapter.ts";
 
-class InMemoryD1Database {
-  constructor() {
-    this.checkpoints = [];
-    this.usageLedger = [];
-  }
-
-  prepare(sql) {
-    const checkpoints = this.checkpoints;
-    const usageLedger = this.usageLedger;
-    const normalizedSql = sql.replace(/\s+/g, " ").trim();
-
-    const makeStatement = (boundArgs) => ({
-      bind(...args) {
-        return makeStatement(args);
-      },
-
-      async first() {
-        const res = await this.all();
-        return res.results.length > 0 ? res.results[0] : null;
-      },
-
-      async all() {
-        if (
-          normalizedSql.startsWith(
-            "SELECT COALESCE(MAX(checkpoint_seq), 0) AS max_seq FROM f14_search_sync_checkpoints",
-          )
-        ) {
-          const [tenantId] = boundArgs;
-          const matching = checkpoints.filter(
-            (row) => row.tenant_id === tenantId,
-          );
-          const maxSeq = matching.reduce(
-            (acc, row) => Math.max(acc, row.checkpoint_seq),
-            0,
-          );
-          return { results: [{ max_seq: maxSeq }], success: true, meta: { changes: 0 } };
-        }
-
-        if (normalizedSql.includes("FROM f14_search_sync_checkpoints")) {
-          let rows = checkpoints.map((row) => ({ ...row }));
-
-          if (normalizedSql.includes("WHERE tenant_id = ? AND idempotency_key = ?")) {
-            const [tenantId, idempotencyKey] = boundArgs;
-            rows = rows.filter(
-              (r) => r.tenant_id === tenantId && r.idempotency_key === idempotencyKey,
-            );
-            rows = rows.slice(0, 1);
-          } else if (
-            normalizedSql.includes(
-              "WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
-            )
-          ) {
-            const [tenantId, id] = boundArgs;
-            rows = rows.filter(
-              (r) =>
-                r.tenant_id === tenantId &&
-                r.id === id &&
-                r.deleted_at === null,
-            );
-            rows = rows.slice(0, 1);
-          } else if (
-            normalizedSql.includes(
-              "WHERE tenant_id = ? AND index_name = ? AND deleted_at IS NULL",
-            )
-          ) {
-            const [tenantId, indexName] = boundArgs;
-            rows = rows
-              .filter(
-                (r) =>
-                  r.tenant_id === tenantId &&
-                  r.index_name === indexName &&
-                  r.deleted_at === null,
-              )
-              .sort((a, b) => b.checkpoint_seq - a.checkpoint_seq);
-          } else if (
-            normalizedSql.includes("WHERE tenant_id = ? AND deleted_at IS NULL")
-          ) {
-            const [tenantId, limit] = boundArgs;
-            rows = rows
-              .filter((r) => r.tenant_id === tenantId && r.deleted_at === null)
-              .sort((a, b) => b.checkpoint_seq - a.checkpoint_seq);
-            if (typeof limit === "number") {
-              rows = rows.slice(0, limit);
-            }
-          }
-
-          return { results: rows, success: true, meta: { changes: 0 } };
-        }
-
-        if (normalizedSql.includes("FROM f14_search_usage_ledger")) {
-          const [tenantId, limit] = boundArgs;
-          const rows = usageLedger
-            .filter((r) => r.tenant_id === tenantId)
-            .map((r) => ({ ...r }))
-            .reverse()
-            .slice(0, typeof limit === "number" ? limit : 100);
-          return { results: rows, success: true, meta: { changes: 0 } };
-        }
-
-        return { results: [], success: true, meta: { changes: 0 } };
-      },
-
-      async run() {
-        if (
-          normalizedSql.startsWith("CREATE TABLE") ||
-          normalizedSql.startsWith("CREATE UNIQUE INDEX") ||
-          normalizedSql.startsWith("CREATE INDEX")
-        ) {
-          return { results: [], success: true, meta: { changes: 0 } };
-        }
-
-        if (normalizedSql.startsWith("INSERT INTO f14_search_sync_checkpoints")) {
-          const [
-            id,
-            tenant_id,
-            idempotency_key,
-            index_name,
-            document_id,
-            title,
-            body_text,
-            vector_json,
-            sync_state,
-            checkpoint_seq,
-            audit_checksum,
-            index_hmac,
-            version,
-            created_at,
-            updated_at,
-          ] = boundArgs;
-
-          checkpoints.push({
-            id,
-            tenant_id,
-            idempotency_key,
-            index_name,
-            document_id,
-            title,
-            body_text,
-            vector_json,
-            sync_state,
-            checkpoint_seq,
-            audit_checksum,
-            index_hmac,
-            version,
-            created_at,
-            updated_at,
-            deleted_at: null,
-          });
-          return { results: [], success: true, meta: { changes: 1 } };
-        }
-
-        if (normalizedSql.startsWith("INSERT INTO f14_search_usage_ledger")) {
-          const [id, tenant_id, checkpoint_id, action, latency_ms, created_at] =
-            boundArgs;
-          usageLedger.push({
-            id,
-            tenant_id,
-            checkpoint_id,
-            action,
-            latency_ms,
-            created_at,
-          });
-          return { results: [], success: true, meta: { changes: 1 } };
-        }
-
-        if (
-          normalizedSql.startsWith(
-            "UPDATE f14_search_sync_checkpoints SET title = ?",
-          )
-        ) {
-          const [
-            title,
-            body_text,
-            sync_state,
-            audit_checksum,
-            index_hmac,
-            version,
-            updated_at,
-            tenant_id,
-            id,
-            expectedVersion,
-          ] = boundArgs;
-
-          let changes = 0;
-          for (let i = 0; i < checkpoints.length; i += 1) {
-            const row = checkpoints[i];
-            if (
-              row.tenant_id === tenant_id &&
-              row.id === id &&
-              row.version === expectedVersion &&
-              row.deleted_at === null
-            ) {
-              row.title = title;
-              row.body_text = body_text;
-              row.sync_state = sync_state;
-              row.audit_checksum = audit_checksum;
-              row.index_hmac = index_hmac;
-              row.version = version;
-              row.updated_at = updated_at;
-              changes = 1;
-              break;
-            }
-          }
-          return { results: [], success: true, meta: { changes } };
-        }
-
-        if (
-          normalizedSql.startsWith(
-            "UPDATE f14_search_sync_checkpoints SET deleted_at = ?",
-          )
-        ) {
-          const [deleted_at, updated_at, tenant_id, id] = boundArgs;
-          let changes = 0;
-          for (let i = 0; i < checkpoints.length; i += 1) {
-            const row = checkpoints[i];
-            if (
-              row.tenant_id === tenant_id &&
-              row.id === id &&
-              row.deleted_at === null
-            ) {
-              row.deleted_at = deleted_at;
-              row.updated_at = updated_at;
-              changes = 1;
-              break;
-            }
-          }
-          return { results: [], success: true, meta: { changes } };
-        }
-
-        throw new Error(`Unsupported SQL in mock D1: ${normalizedSql}`);
-      },
-    });
-
-    return makeStatement([]);
-  }
-}
+import { createSqliteD1Database } from "../../core/test_d1_helper.mjs";
 
 const TEST_SECRET = "f14-hybrid-search-signing-secret-v1";
 
@@ -380,7 +145,7 @@ test("BM25 + quantized vector RRF fusion ranks hybrid matches ahead of single-si
 });
 
 test("strict tenant isolation prevents cross-tenant leakage on search and reads", async () => {
-  const db = new InMemoryD1Database();
+  const db = createSqliteD1Database();
   const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
   await repo.ensureSchema();
 
@@ -432,8 +197,9 @@ test("strict tenant isolation prevents cross-tenant leakage on search and reads"
 });
 
 test("SHA-256 audit checksum and HMAC-SHA256 index signature verify and detect tampering", async () => {
-  const db = new InMemoryD1Database();
+  const db = createSqliteD1Database();
   const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
 
   const input = validateIndexDocumentInput({
     indexName: "docs",
@@ -460,8 +226,9 @@ test("SHA-256 audit checksum and HMAC-SHA256 index signature verify and detect t
 });
 
 test("idempotency replay returns original record without duplicate writes", async () => {
-  const db = new InMemoryD1Database();
+  const db = createSqliteD1Database();
   const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
 
   const input = validateIndexDocumentInput({
     indexName: "docs",
@@ -493,8 +260,9 @@ test("idempotency replay returns original record without duplicate writes", asyn
 });
 
 test("optimistic lock throws 409 conflict on stale version and 404 on missing checkpoint", async () => {
-  const db = new InMemoryD1Database();
+  const db = createSqliteD1Database();
   const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
 
   const input = validateIndexDocumentInput({
     indexName: "docs",
@@ -554,8 +322,9 @@ test("optimistic lock throws 409 conflict on stale version and 404 on missing ch
 });
 
 test("soft-delete excludes document from search while preserving immutable usage ledger", async () => {
-  const db = new InMemoryD1Database();
+  const db = createSqliteD1Database();
   const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
 
   const input = validateIndexDocumentInput({
     indexName: "archive",
@@ -686,4 +455,27 @@ test("local ranking uses only the newest checkpoint per tenant and index and hon
   assert.equal((await search("old")).results.length, 0);
   const { record: reindexed } = await repo.indexDocument("tenant-a", "fixture", { ...base, title: "Explicit restore" });
   assert.equal((await search("restore")).results[0].id, reindexed.id);
+});
+
+
+test("checkpoint writes and usage roll back together, and concurrent creates replay once", async () => {
+  const db = createSqliteD1Database();
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
+  const input = { documentId: "fixture", indexName: "kb", title: "Fixture", bodyText: "Test", vector: [1, 0, 0, 0] };
+  const { record } = await repo.indexDocument("tenant", "fixture", input, "existing");
+  db.exec("CREATE TRIGGER reject_usage BEFORE INSERT ON f14_search_usage_ledger BEGIN SELECT RAISE(ABORT, 'test ledger failure'); END");
+  await assert.rejects(() => repo.indexDocument("tenant", "fixture", { ...input, documentId: "no-row" }), /test ledger failure/);
+  await assert.rejects(() => repo.updateCheckpoint("tenant", "fixture", record.id, { expectedVersion: 1, title: "No write" }), /test ledger failure/);
+  await assert.rejects(() => repo.deleteCheckpoint("tenant", "fixture", record.id), /test ledger failure/);
+  assert.deepEqual(await repo.listCheckpoints("tenant"), [record]);
+  db.exec("DROP TRIGGER reject_usage");
+  const another = { ...input, documentId: "concurrent" };
+  const results = await Promise.all(Array.from({ length: 4 }, () => repo.indexDocument("tenant", "fixture", another, "same")));
+  assert.equal(new Set(results.map((item) => item.record.id)).size, 1);
+  assert.equal(results.filter((item) => !item.replayed).length, 1);
+  assert.equal((await repo.listUsageLedger("tenant")).length, 2);
+  await assert.rejects(() => repo.indexDocument("tenant", "fixture", { ...another, title: "Different" }, "same"), HybridSearchConflictError);
+  await repo.deleteCheckpoint("tenant", "fixture", results[0].record.id);
+  await assert.rejects(() => repo.indexDocument("tenant", "fixture", another, "same"), HybridSearchConflictError);
 });
