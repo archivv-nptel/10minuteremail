@@ -54,6 +54,7 @@ function formatDigestPreview(digest: string): string {
       <p class="dns-auth-usage" data-testid="total-verifications">
         Total Verifications: {{ props.totalVerifications }}
       </p>
+      <p data-testid="dns-plan-scope">Local record plan only. No live DNS records are checked or changed.</p>
     </header>
 
     <div
@@ -129,7 +130,7 @@ function formatDigestPreview(digest: string): string {
             <td :title="policy.dnssecDsDigest">
               <code>{{ formatDigestPreview(policy.dnssecDsDigest) }}</code>
             </td>
-            <td>{{ policy.verificationStatus }}</td>
+            <td>{{ policy.verificationStatus === 'verified' ? 'locally verified' : policy.verificationStatus }}</td>
             <td>v{{ policy.version }}</td>
             <td>
               <button

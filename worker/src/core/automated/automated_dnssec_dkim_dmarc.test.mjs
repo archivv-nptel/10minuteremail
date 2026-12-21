@@ -415,6 +415,7 @@ describe('R25-F05 Automated DNSSEC/DKIM/DMARC Setup', () => {
 
   it('enforces fail-closed 401/403 auth, RBAC, and tenant isolation guards', async () => {
     const app = createDnsAuthPolicyApp({
+      auditSecret: TEST_AUDIT_SECRET,
       authConfig: { signingSecret: TEST_SIGNING_SECRET },
     });
 
@@ -508,6 +509,7 @@ describe('R25-F05 Automated DNSSEC/DKIM/DMARC Setup', () => {
 
   it('rejects invalid domains and strict-mode DMARC p=none with 400', async () => {
     const app = createDnsAuthPolicyApp({
+      auditSecret: TEST_AUDIT_SECRET,
       authConfig: { signingSecret: TEST_SIGNING_SECRET },
     });
     const editorHeaders = await authHeaders({
@@ -616,4 +618,39 @@ describe('R25-F05 Automated DNSSEC/DKIM/DMARC Setup', () => {
     assert.equal(healthyHealth.status, 'healthy');
     assert.equal(healthyHealth.storageMode, 'd1');
   });
+});
+
+it('requires an explicit audit key and labels outcomes as local-only', async () => {
+  const authConfig = { signingSecret: TEST_SIGNING_SECRET };
+  assert.throws(() => new DnsAuthPolicyRepository(), /AUDIT_SECRET_UNAVAILABLE/);
+  const headers = await authHeaders({ actorId: 'fixture', tenantId: 'tenant-fixture', roles: ['editor'] });
+  const health = `${R25_F05_ROUTE_BASE}/health`;
+  const policies = `${R25_F05_ROUTE_BASE}/policies`;
+  const request = { method: 'POST', headers, body: JSON.stringify({
+    domain: 'example.test', dkimSelector: 's1', dkimPublicKeyPem: SAMPLE_DKIM_PEM, dmarcPolicy: 'reject',
+  }) };
+  for (const auditSecret of [undefined, 'too-short', ' '.repeat(32)]) {
+    const app = createDnsAuthPolicyApp({ authConfig, auditSecret });
+    assert.equal((await app.request(health)).status, 401);
+    for (const res of [await app.request(health, { headers }), await app.request(policies, request)]) {
+      assert.equal(res.status, 503);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.equal((await res.json()).error.code, 'DNS_POLICY_UNAVAILABLE');
+    }
+  }
+  const configured = createDnsAuthPolicyApp({ authConfig, auditSecret: TEST_AUDIT_SECRET });
+  const ready = await (await configured.request(health, { headers })).json();
+  assert.equal(ready.storageMode, 'local_fallback');
+  assert.equal(ready.status, 'degraded');
+  const conflict = await configured.request(policies, {
+    ...request, headers: { ...headers, 'Idempotency-Key': 'header-key' },
+    body: JSON.stringify({ ...JSON.parse(request.body), idempotencyKey: 'body-key' }),
+  });
+  assert.equal(conflict.status, 400);
+  assert.equal((await conflict.json()).error.code, 'IDEMPOTENCY_KEY_MISMATCH');
+  const empty = await (await configured.request(health, { headers })).json();
+  assert.equal(empty.policyCount, 0);
+  const response = await configured.request(policies, request);
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).verificationScope, 'local_record_plan');
 });

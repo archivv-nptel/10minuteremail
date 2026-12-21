@@ -2,13 +2,14 @@
  * Feature R25-F05: Automated DNSSEC/DKIM/DMARC Setup
  * Layer 3 fail-closed Hono API service.
  */
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
   requireAuthenticatedPrincipal,
   type ProdAuthConfig,
 } from '../../auth/prod_auth_guard.ts';
 import {
   DnsAuthPolicyRepository,
+  hasDnsAuditSecret,
   type D1LikeDatabase,
 } from './automated_dnssec_dkim_dmarc_adapter.ts';
 import {
@@ -36,14 +37,20 @@ function extractBodyTenantId(body: unknown): string | undefined {
   return undefined;
 }
 
+function unavailable(c: Context): Response {
+  return c.json({
+    ok: false,
+    error: { code: 'DNS_POLICY_UNAVAILABLE', message: 'DNS policy service is not configured.' },
+  }, 503, { 'cache-control': 'no-store' });
+}
+
 export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): Hono {
   const app = new Hono();
   const repository =
     options.repository ??
-    new DnsAuthPolicyRepository({
-      db: options.db ?? null,
-      auditSecret: options.auditSecret,
-    });
+    (hasDnsAuditSecret(options.auditSecret)
+      ? new DnsAuthPolicyRepository({ db: options.db ?? null, auditSecret: options.auditSecret })
+      : null);
 
   // GET /health (viewer)
   app.get(`${R25_F05_ROUTE_BASE}/health`, async (c) => {
@@ -55,6 +62,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repository) return unavailable(c);
 
     const health = await repository.getHealth(auth.principal.tenantId);
     return c.json(
@@ -62,6 +70,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
         ok: true,
         eventType: R25_F05_CLOUDEVENT_TYPE,
         tenantId: auth.principal.tenantId,
+        verificationScope: 'local_record_plan',
         ...health,
       },
       200,
@@ -79,6 +88,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repository) return unavailable(c);
 
     const result = await repository.listPolicies(auth.principal.tenantId);
     return c.json(
@@ -86,6 +96,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
         ok: true,
           eventType: R25_F05_CLOUDEVENT_TYPE,
         tenantId: auth.principal.tenantId,
+        verificationScope: 'local_record_plan',
         ...result,
       },
       200,
@@ -113,6 +124,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repository) return unavailable(c);
 
     const validated = validateCreateDnsPolicyInput(rawBody);
     if (!validated.ok) {
@@ -130,6 +142,13 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     }
 
     const headerIdempotencyKey = c.req.header('idempotency-key')?.trim();
+    if (headerIdempotencyKey && validated.value.idempotencyKey &&
+        headerIdempotencyKey !== validated.value.idempotencyKey) {
+      return c.json({
+        ok: false,
+        error: { code: 'IDEMPOTENCY_KEY_MISMATCH', message: 'Header and body idempotency keys must match.' },
+      }, 400, { 'cache-control': 'no-store' });
+    }
     const idempotencyKey =
       headerIdempotencyKey && headerIdempotencyKey.length > 0
         ? headerIdempotencyKey
@@ -163,6 +182,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
         eventType: R25_F05_CLOUDEVENT_TYPE,
         tenantId: auth.principal.tenantId,
         replayed: created.replayed,
+        verificationScope: 'local_record_plan',
         policy: created.policy,
         usage: created.usage,
         storageMode: created.storageMode,
@@ -197,6 +217,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repository) return unavailable(c);
 
     const policyId = c.req.param('id')?.trim();
     if (!policyId) {
@@ -258,6 +279,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
         featureId: R25_F05_FEATURE_ID,
         eventType: R25_F05_CLOUDEVENT_TYPE,
         tenantId: auth.principal.tenantId,
+        verificationScope: 'local_record_plan',
         policy: updated.policy,
         usage: updated.usage,
         storageMode: updated.storageMode,
@@ -279,6 +301,7 @@ export function createDnsAuthPolicyApp(options: DnsAuthPolicyAppOptions = {}): H
     if (!auth.ok) {
       return auth.response;
     }
+    if (!repository) return unavailable(c);
 
     const policyId = c.req.param('id')?.trim();
     if (!policyId) {

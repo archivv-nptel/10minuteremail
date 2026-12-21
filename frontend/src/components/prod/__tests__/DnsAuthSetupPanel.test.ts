@@ -142,7 +142,8 @@ describe('DnsAuthSetupPanel', () => {
     expect(table?.textContent).toContain('mail.example.com');
     expect(table?.textContent).toContain('s2026');
     expect(table?.textContent).toContain('reject');
-    expect(table?.textContent).toContain('verified');
+    expect(table?.textContent).toContain('locally verified');
+    expect(root.querySelector('[data-testid="dns-plan-scope"]')?.textContent).toContain('No live DNS records are checked or changed');
     expect(table?.textContent).toContain('v2');
 
     const deleteBtn = root.querySelector(

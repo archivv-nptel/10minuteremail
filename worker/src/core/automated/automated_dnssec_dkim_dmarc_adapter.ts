@@ -29,7 +29,7 @@ export interface D1LikeDatabase {
 
 export interface DnsAuthPolicyRepositoryOptions {
   db?: D1LikeDatabase | null;
-  auditSecret?: string;
+  auditSecret: string;
   now?: () => Date;
 }
 
@@ -138,8 +138,15 @@ interface SqlUsageRow {
   updated_at: string;
 }
 
-const DEFAULT_AUDIT_HMAC_SECRET =
-  '10minuteremail-r25-f05-dnssec-dkim-dmarc-audit-hmac-v1';
+export function hasDnsAuditSecret(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 32 && value.trim() === value;
+}
+
+function requireDnsAuditSecret(value: unknown): string {
+  if (!hasDnsAuditSecret(value)) throw new Error('R25_F05_AUDIT_SECRET_UNAVAILABLE');
+  return value;
+}
+
 const AUDIT_GENESIS_CHECKSUM = 'GENESIS';
 
 function bytesToHex(bytes: Uint8Array, upper: boolean): string {
@@ -197,7 +204,7 @@ export async function computeAuditHmacSha256(
 ): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(requireDnsAuditSecret(secret)),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -342,9 +349,9 @@ export class DnsAuthPolicyRepository {
   private readonly degradedTenants = new Set<string>();
   private readonly auditChainTips = new Map<string, string>();
 
-  constructor(options: DnsAuthPolicyRepositoryOptions = {}) {
+  constructor(options: DnsAuthPolicyRepositoryOptions) {
+    this.auditSecret = requireDnsAuditSecret(options?.auditSecret);
     this.db = options.db ?? null;
-    this.auditSecret = options.auditSecret ?? DEFAULT_AUDIT_HMAC_SECRET;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -458,11 +465,12 @@ export class DnsAuthPolicyRepository {
       policyCount = this.countLocalPolicies(tenantId);
     }
 
-    const degraded = this.degradedTenants.has(tenantId);
+    const storageMode = this.resolveStorageMode(tenantId);
+    const degraded = storageMode !== 'd1';
     return {
       featureId: R25_F05_FEATURE_ID,
       status: degraded ? 'degraded' : 'healthy',
-      storageMode: this.resolveStorageMode(tenantId),
+      storageMode,
       degraded,
       policyCount,
       totalVerifications: usage.totalVerifications,
