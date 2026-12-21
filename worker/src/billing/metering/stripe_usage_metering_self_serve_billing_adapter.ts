@@ -169,19 +169,25 @@ export class BillingEntitlementRepository {
     this.signingSecret = signingSecret;
   }
 
-  private async appendLedger(
+  private async mutateWithLedger(
+    mutation: D1PreparedStatement,
     tenantId: string,
-    entitlementId: string | null,
+    entitlementId: string,
     action: string,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
-    await this.db
-      .prepare(
-        'INSERT INTO f20_billing_usage_ledger (id, tenant_id, entitlement_id, action, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .bind(crypto.randomUUID(), tenantId, entitlementId, action, latencyMs, createdAt)
-      .run();
+  ): Promise<number> {
+    const ledger = this.db.prepare(
+      `INSERT INTO f20_billing_usage_ledger (id, tenant_id, entitlement_id, action, latency_ms, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+    ).bind(crypto.randomUUID(), tenantId, entitlementId, action, latencyMs, createdAt);
+    const result = await this.db.batch([mutation, ledger]);
+    const changed = result[0]?.meta?.changes;
+    if (result.length !== 2 || result.some(row => !row.success) ||
+        (changed !== 0 && changed !== 1) || changed !== result[1]?.meta?.changes) {
+      throw new Error('Billing state and usage ledger changes were not confirmed.');
+    }
+    return changed;
   }
 
   async createEntitlement(
@@ -193,19 +199,24 @@ export class BillingEntitlementRepository {
     const startedAt = Date.now();
     const normKey = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
 
-    if (normKey !== null) {
+    const readReplay = async () => {
+      if (normKey === null) return null;
       const existing = await this.db
         .prepare(
-          `SELECT ${SELECT_COLS} FROM f20_billing_entitlements WHERE tenant_id = ? AND idempotency_key = ? AND deleted_at IS NULL LIMIT 1`,
+          `SELECT ${SELECT_COLS} FROM f20_billing_entitlements WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1`,
         )
         .bind(tenantId, normKey)
         .first<BillingRow>();
-      if (existing) {
-        const latencyMs = Math.max(0, Date.now() - startedAt);
-        await this.appendLedger(tenantId, existing.id, `create_replay:${actorId}`, latencyMs, new Date().toISOString());
-        return { record: mapRow(existing), replayed: true, latencyMs };
+      if (!existing) return null;
+      if (existing.deleted_at !== null || existing.plan_tier !== input.planTier ||
+          existing.billing_period !== input.billingPeriod || existing.metered_units !== input.meteredUnits ||
+          existing.stripe_customer_ref !== (input.stripeCustomerRef ?? null)) {
+        throw new BillingConflictError('Idempotency key is already used by another or deleted entitlement.');
       }
-    }
+      return { record: mapRow(existing), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
+    };
+    const replay = await readReplay();
+    if (replay) return replay;
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
@@ -227,7 +238,7 @@ export class BillingEntitlementRepository {
       hmacSha256Hex(this.signingSecret, `${tenantId}:${id}:1:${canonical}`),
     ]);
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f20_billing_entitlements (${SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
@@ -248,11 +259,18 @@ export class BillingEntitlementRepository {
         1,
         nowIso,
         nowIso,
-      )
-      .run();
+      );
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, `create:${actorId}`, latencyMs, nowIso);
+    try {
+      if (await this.mutateWithLedger(insert, tenantId, id, `create:${actorId}`, latencyMs, nowIso) !== 1) {
+        throw new Error('Entitlement was not stored.');
+      }
+    } catch (error) {
+      const winner = await readReplay();
+      if (winner) return winner;
+      throw error;
+    }
 
     return {
       record: {
@@ -341,7 +359,7 @@ export class BillingEntitlementRepository {
       hmacSha256Hex(this.signingSecret, `${tenantId}:${id}:${nextVersion}:${canonical}`),
     ]);
 
-    const res = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f20_billing_entitlements
          SET plan_tier = ?, included_quota = ?, metered_units = ?, overage_units = ?,
@@ -363,15 +381,13 @@ export class BillingEntitlementRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
+      );
 
-    if (res.meta.changes === 0) {
+    const changed = await this.mutateWithLedger(update, tenantId, id, `update:${actorId}`, Math.max(0, Date.now() - startedAt), nowIso);
+    if (changed === 0) {
       throw new BillingConflictError(`Concurrent modification detected for '${id}'.`);
     }
 
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, `update:${actorId}`, latencyMs, nowIso);
 
     return {
       ...existing,
@@ -391,16 +407,14 @@ export class BillingEntitlementRepository {
   async deleteEntitlement(tenantId: string, actorId: string, id: string): Promise<void> {
     const startedAt = Date.now();
     const nowIso = new Date().toISOString();
-    const res = await this.db
+    const archive = this.db
       .prepare(
         'UPDATE f20_billing_entitlements SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
       )
-      .bind(nowIso, nowIso, tenantId, id)
-      .run();
-    if (res.meta.changes === 0) {
+      .bind(nowIso, nowIso, tenantId, id);
+    const changed = await this.mutateWithLedger(archive, tenantId, id, `delete:${actorId}`, Math.max(0, Date.now() - startedAt), nowIso);
+    if (changed === 0) {
       throw new BillingNotFoundError(`Billing entitlement '${id}' not found.`);
     }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, `delete:${actorId}`, latencyMs, nowIso);
   }
 }

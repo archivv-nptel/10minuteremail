@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,37 +18,22 @@ import {
 
 function createDb() {
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(`
-    CREATE TABLE f20_billing_entitlements (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
-      idempotency_key TEXT,
-      plan_tier TEXT NOT NULL,
-      billing_period TEXT NOT NULL,
-      included_quota INTEGER NOT NULL,
-      metered_units INTEGER NOT NULL DEFAULT 0,
-      overage_units INTEGER NOT NULL DEFAULT 0,
-      estimated_cost_cents INTEGER NOT NULL DEFAULT 0,
-      stripe_customer_ref TEXT,
-      status TEXT NOT NULL DEFAULT 'active',
-      audit_checksum TEXT NOT NULL,
-      entitlement_hmac TEXT NOT NULL,
-      version INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      deleted_at TEXT
-    );
-    CREATE TABLE f20_billing_usage_ledger (
-      id TEXT PRIMARY KEY,
-      tenant_id TEXT NOT NULL,
-      entitlement_id TEXT,
-      action TEXT NOT NULL,
-      latency_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL
-    );
-  `);
+  sqlite.exec(readFileSync(new URL(
+    '../../../../db/migrations/r25-f20_stripe_usage_metering_self_serve_billing.sql', import.meta.url,
+  ), 'utf8'));
   return {
     sqlite,
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const results = statements.map(statement => statement.runSync());
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -63,6 +49,9 @@ function createDb() {
           return { results: sqlite.prepare(sql).all(...params), success: true, meta: { changes: 0 } };
         },
         async run() {
+          return this.runSync();
+        },
+        runSync() {
           const info = sqlite.prepare(sql).run(...params);
           return { results: [], success: true, meta: { changes: Number(info.changes ?? 0) } };
         },
@@ -157,6 +146,39 @@ describe('R25-F20 Stripe/Usage Metering & Self-Serve Billing', () => {
     assert.equal(await repo.getEntitlement('tenant-a', c1.record.id), null);
 
     const ledgerCount = db.sqlite.prepare('SELECT COUNT(*) AS cnt FROM f20_billing_usage_ledger').get();
-    assert.equal(ledgerCount.cnt, 4);
+    assert.equal(ledgerCount.cnt, 3);
   });
+});
+
+it('rolls back local metering when the ledger fails and counts simultaneous creates once', async () => {
+  const db = createDb();
+  const repo = new BillingEntitlementRepository(db, 'synthetic-billing-signing-secret');
+  const input = { planTier: 'pro', billingPeriod: '2026-12', meteredUnits: 12 };
+  const fail = () => db.sqlite.exec(`CREATE TRIGGER fail_billing_ledger BEFORE INSERT ON f20_billing_usage_ledger
+    BEGIN SELECT RAISE(ABORT, 'synthetic ledger failure'); END;`);
+  const recover = () => db.sqlite.exec('DROP TRIGGER fail_billing_ledger');
+  const catalog = () => db.sqlite.prepare('SELECT * FROM f20_billing_entitlements').all();
+  fail();
+  await assert.rejects(() => repo.createEntitlement('tenant-a', 'actor-a', input, 'fixture'));
+  assert.deepEqual(catalog(), []);
+  recover();
+  const same = await Promise.all(Array.from({ length: 4 }, () =>
+    repo.createEntitlement('tenant-a', 'actor-a', input, 'fixture')));
+  assert.equal(same.filter(x => !x.replayed).length, 1);
+  assert.equal(new Set(same.map(x => x.record.id)).size, 1);
+  const id = same[0].record.id;
+  await assert.rejects(
+    () => repo.createEntitlement('tenant-a', 'actor-a', { ...input, meteredUnits: 13 }, 'fixture'),
+    BillingConflictError,
+  );
+  const before = catalog();
+  fail();
+  await assert.rejects(() => repo.updateEntitlement('tenant-a', 'actor-a', id, {
+    expectedVersion: 1, addMeteredUnits: 10,
+  }));
+  await assert.rejects(() => repo.deleteEntitlement('tenant-a', 'actor-a', id));
+  assert.deepEqual(catalog(), before);
+  recover();
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM f20_billing_usage_ledger').get().n, 1);
+  db.sqlite.close();
 });
