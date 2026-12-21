@@ -86,7 +86,17 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
     assert.equal(data.featureId, R25_F03_FEATURE_ID);
     assert.equal(data.eventType, R25_F03_CLOUDEVENT_TYPE);
     assert.equal(data.idempotentReplay, false);
-    assert.equal(data.extraction.otpCode, '482910');
+    assert.ok(!('otpCode' in data.extraction));
+    assert.ok(!('payloadDigest' in data.extraction));
+    assert.ok(!('auditChecksum' in data.extraction));
+    const listed = await app.request(`${R25_F03_ROUTE_BASE}/extractions`, {
+      headers: await authHeaders('tenant-alpha', ['viewer'], 'view-fixture'),
+    });
+    assert.equal(listed.status, 200);
+    const records = (await listed.json()).items;
+    assert.equal(records.length, 1);
+    assert.ok(!('otpCode' in records[0]) && !('payloadDigest' in records[0]));
+
     assert.equal(data.extraction.invoiceNumber, 'INV-2026-8841');
     assert.equal(data.extraction.invoiceTotalCents, 124950);
     assert.equal(data.extraction.currency, 'USD');
@@ -107,8 +117,8 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
       headers,
       body: JSON.stringify({
         mailboxId: 'mbx-sec-01',
-        subject: 'Login OTP',
-        bodyText: 'Use security code 739104 to finish signing in.',
+        subject: 'Invoice INV-7391',
+        bodyText: 'Invoice #INV-7391. Total Due: EUR 12.00.',
       }),
     });
 
@@ -123,7 +133,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
     assert.equal(valid, true);
 
     const tampered = await verifyAuditSealHmacSha256(
-      { ...rec, otpCode: '999999' },
+      { ...rec, invoiceTotalCents: 999999 },
       TEST_AUDIT_SECRET,
     );
     assert.equal(tampered, false);
@@ -219,7 +229,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
       body: JSON.stringify({
         mailboxId: 'mbx-crud',
         subject: 'Invoice INV-5501',
-        bodyText: 'Invoice #INV-5501 Total Due: EUR 89.00. Verification code: 654321.',
+        bodyText: 'Invoice #INV-5501 Total Due: EUR 89.00.',
       }),
     });
     assert.equal(createdRes.status, 201);
@@ -599,4 +609,18 @@ test('only reports durable health when both extraction tables exist and rejects 
   const unavailable = await (await app.request(path, { headers })).json();
   assert.equal(unavailable.status, 'degraded');
   assert.equal(unavailable.storageMode, 'local_fallback');
+});
+
+test('authorizes before parsing and rejects oversized synthetic invoice bodies', async () => {
+  const { app } = createTestApp();
+  const endpoint = `${R25_F03_ROUTE_BASE}/extractions`;
+  const body = JSON.stringify({ bodyText: 'X'.repeat(132_000) });
+  const unauthorized = await app.request(endpoint, { method: 'POST', body });
+  assert.equal(unauthorized.status, 401);
+  const headers = await authHeaders('fixture-size', ['editor'], 'editor-fixture');
+  const tooLarge = await app.request(endpoint, { method: 'POST', headers, body });
+  assert.equal(tooLarge.status, 413);
+  assert.equal(tooLarge.headers.get('cache-control'), 'no-store');
+  const list = await app.request(endpoint, { headers });
+  assert.deepEqual((await list.json()).items, []);
 });

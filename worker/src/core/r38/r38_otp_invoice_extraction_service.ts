@@ -17,6 +17,7 @@ import {
   R25_F03_CLOUDEVENT_TYPE,
   R25_F03_FEATURE_ID,
   R25_F03_ROUTE_BASE,
+  type ExtractionRecord,
   validateCreateExtractionRequest,
   validateUpdateExtractionRequest,
 } from './r38_otp_invoice_extraction_schema.ts';
@@ -30,7 +31,7 @@ export interface OtpInvoiceExtractionAppOptions {
 function jsonNoStore(
   c: Context,
   body: Record<string, unknown>,
-  status: 200 | 201 | 400 | 404 | 409 | 503 = 200,
+  status: 200 | 201 | 400 | 403 | 404 | 409 | 413 | 503 = 200,
 ): Response {
   c.header('cache-control', 'no-store');
   return c.json(body, status);
@@ -38,13 +39,41 @@ function jsonNoStore(
 
 async function parseJsonBodySafe(
   c: Context,
-): Promise<{ ok: true; body: unknown } | { ok: false }> {
+): Promise<{ ok: true; body: unknown } | { ok: false; tooLarge?: boolean }> {
+  const maxBytes = 128 * 1024;
+  if (Number(c.req.header('content-length') ?? 0) > maxBytes) return { ok: false, tooLarge: true };
+  const reader = c.req.raw.body?.getReader();
+  if (!reader) return { ok: false };
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+  const chunks: string[] = [];
+  let bytes = 0;
   try {
-    const parsed: unknown = await c.req.json();
-    return { ok: true, body: parsed };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    return { ok: true, body: JSON.parse(chunks.join('')) as unknown };
   } catch {
+    await reader.cancel().catch(() => undefined);
     return { ok: false };
+  } finally {
+    reader.releaseLock();
   }
+}
+
+function publicExtraction(record: ExtractionRecord) {
+  if (record.otpCode === null) return record;
+  // Historical rows can include credentials. Expose neither the credential
+  // nor digests that incorporate it outside the repository.
+  const { otpCode: _code, payloadDigest: _payload, auditChecksum: _audit, ...metadata } = record;
+  return metadata;
 }
 
 function extractBodyTenantId(body: unknown): string | undefined {
@@ -120,7 +149,7 @@ export function createOtpInvoiceExtractionApp(
       ok: true,
       featureId: R25_F03_FEATURE_ID,
       tenantId: auth.principal.tenantId,
-      items: listed.items,
+      items: listed.items.map(publicExtraction),
       totalExtractions: listed.totalExtractions,
       storageMode: listed.storageMode,
       serverLatencyMs: listed.serverLatencyMs,
@@ -128,19 +157,24 @@ export function createOtpInvoiceExtractionApp(
   });
 
   app.post(`${R25_F03_ROUTE_BASE}/extractions`, async (c) => {
-    const parsed = await parseJsonBodySafe(c);
-    const bodyTenantId = parsed.ok ? extractBodyTenantId(parsed.body) : undefined;
-    const requestedTenantId = bodyTenantId ?? c.req.query('tenantId');
-
     const auth = await requireAuthenticatedPrincipal(c, {
       requiredRole: 'editor',
-      requestedTenantId,
+      requestedTenantId: c.req.query('tenantId'),
       config: options.authConfig,
     });
     if (!auth.ok) {
       return auth.response;
     }
     if (!repo) return unavailable(c);
+
+    const parsed = await parseJsonBodySafe(c);
+    if (!parsed.ok && parsed.tooLarge) {
+      return jsonNoStore(c, { ok: false, error: { code: 'BODY_TOO_LARGE' } }, 413);
+    }
+    const bodyTenantId = parsed.ok ? extractBodyTenantId(parsed.body) : undefined;
+    if (bodyTenantId !== undefined && bodyTenantId !== auth.principal.tenantId) {
+      return jsonNoStore(c, { ok: false, error: { code: 'TENANT_MISMATCH' } }, 403);
+    }
 
     if (!parsed.ok) {
       return jsonNoStore(
@@ -186,7 +220,7 @@ export function createOtpInvoiceExtractionApp(
         ok: true,
         featureId: R25_F03_FEATURE_ID,
         eventType: R25_F03_CLOUDEVENT_TYPE,
-        extraction: created.record,
+        extraction: publicExtraction(created.record),
         idempotentReplay: created.idempotentReplay,
         totalExtractions: created.totalExtractions,
         storageMode: created.storageMode,
@@ -197,19 +231,24 @@ export function createOtpInvoiceExtractionApp(
   });
 
   app.put(`${R25_F03_ROUTE_BASE}/extractions/:id`, async (c) => {
-    const parsed = await parseJsonBodySafe(c);
-    const bodyTenantId = parsed.ok ? extractBodyTenantId(parsed.body) : undefined;
-    const requestedTenantId = bodyTenantId ?? c.req.query('tenantId');
-
     const auth = await requireAuthenticatedPrincipal(c, {
       requiredRole: 'editor',
-      requestedTenantId,
+      requestedTenantId: c.req.query('tenantId'),
       config: options.authConfig,
     });
     if (!auth.ok) {
       return auth.response;
     }
     if (!repo) return unavailable(c);
+
+    const parsed = await parseJsonBodySafe(c);
+    if (!parsed.ok && parsed.tooLarge) {
+      return jsonNoStore(c, { ok: false, error: { code: 'BODY_TOO_LARGE' } }, 413);
+    }
+    const bodyTenantId = parsed.ok ? extractBodyTenantId(parsed.body) : undefined;
+    if (bodyTenantId !== undefined && bodyTenantId !== auth.principal.tenantId) {
+      return jsonNoStore(c, { ok: false, error: { code: 'TENANT_MISMATCH' } }, 403);
+    }
 
     if (!parsed.ok) {
       return jsonNoStore(
@@ -286,7 +325,7 @@ export function createOtpInvoiceExtractionApp(
         ok: true,
         featureId: R25_F03_FEATURE_ID,
         eventType: R25_F03_CLOUDEVENT_TYPE,
-        extraction: updated.record,
+        extraction: publicExtraction(updated.record),
         totalExtractions: updated.totalExtractions,
         storageMode: updated.storageMode,
         serverLatencyMs: updated.serverLatencyMs,
