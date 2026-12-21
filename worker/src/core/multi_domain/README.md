@@ -18,7 +18,14 @@ bidirectional route can select the existing `resend`, `smtp`, or
 `cloudflare` provider; unconfigured, unsupported, or ambiguous selection
 fails rather than trying a different provider. Unmapped domains, domains
 with no active match, and the existing verified-recipient path are unchanged.
-No custom SMTP endpoints, DNS changes, or DAG evaluation are enabled.
+No custom SMTP endpoints or DNS changes are enabled by these switches.
+
+Set `ENABLE_R25_F01_DISPATCH_DAG=true` to additionally require a bounded
+dispatch path for matched routes. A single ingress can traverse filter nodes
+to a terminal pool-dispatch node. Conditions are limited to `always`, `inbound`,
+and `outbound` (empty means always); lower priority numbers win and tied
+preferred edges are rejected. Rewrite, egress, arbitrary expressions,
+and changing the deployment transport are not supported by this mode.
 
 Set `ENABLE_R25_F01_INBOUND=true` separately to opt into inbound policy.
 For a deployment-owned domain, use a single active inbound-only route with
