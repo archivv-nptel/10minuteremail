@@ -23,7 +23,6 @@ import type {
   CreateTupleInput,
   RebacEffect,
   RebacEvaluationResult,
-  RebacIncidentSeverity,
   RebacRelation,
   RebacStatus,
   RebacSubjectType,
@@ -193,51 +192,31 @@ export class RebacTenantIsolationRepository {
     return { auditChecksum, tupleHmac };
   }
 
-  private async appendUsageLedger(
-    tenantId: string,
-    tupleId: string | null,
-    action: string,
-    startedMs: number,
-  ): Promise<void> {
-    const latencyMs = Number(
-      Math.max(0, performance.now() - startedMs).toFixed(3),
-    );
-    const ledgerId = `led_${crypto.randomUUID()}`;
-    const createdAt = new Date().toISOString();
-    await this.db
-      .prepare(
-        `INSERT INTO f09_rebac_usage_ledger
-         (id, tenant_id, tuple_id, action, latency_ms, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-      )
-      .bind(ledgerId, tenantId, tupleId, action, latencyMs, createdAt)
-      .run();
+  private async mutate(
+    write: D1PreparedStatement, tenantId: string, tupleId: string, action: string, started: number,
+  ): Promise<boolean> {
+    const usage = this.db.prepare(
+      `INSERT INTO f09_rebac_usage_ledger (id, tenant_id, tuple_id, action, latency_ms, created_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE changes() = 1`,
+    ).bind(`led_${crypto.randomUUID()}`, tenantId, tupleId, action,
+      Number((performance.now() - started).toFixed(3)), new Date().toISOString());
+    const [written, logged] = await this.db.batch([write, usage]);
+    if (!written?.success || !logged?.success || ![0, 1].includes(written.meta.changes) ||
+        written.meta.changes !== logged.meta.changes) {
+      throw new Error('ReBAC storage returned an unexpected result.');
+    }
+    return written.meta.changes === 1;
   }
 
-  private async recordIncident(
-    tenantId: string,
-    incidentType: string,
-    severity: RebacIncidentSeverity,
-    details: Record<string, unknown>,
-  ): Promise<void> {
-    const incidentId = `inc_${crypto.randomUUID()}`;
-    const createdAt = new Date().toISOString();
-    await this.db
-      .prepare(
-        `INSERT INTO f09_reliability_incidents
-         (id, tenant_id, incident_type, severity, details_json, resolved_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      )
-      .bind(
-        incidentId,
-        tenantId,
-        incidentType,
-        severity,
-        JSON.stringify(details),
-        null,
-        createdAt,
-      )
-      .run();
+  private async findReplay(tenantId: string, key: string) {
+    const row = await this.db.prepare(
+      `SELECT id, tenant_id, idempotency_key, object_type, object_id, relation,
+              subject_type, subject_id, effect, status, audit_checksum, tuple_hmac,
+              version, created_at, updated_at, deleted_at
+       FROM f09_rebac_tuples WHERE tenant_id = ?1 AND idempotency_key = ?2`,
+    ).bind(tenantId, key).first<RebacTupleRow>();
+    if (row?.deleted_at || row?.status === 'revoked') throw new RebacConflictError(row.id, 1, row.version);
+    return row ? { tuple: mapTupleRow(row), replayed: true as const } : null;
   }
 
   async createTuple(
@@ -253,27 +232,8 @@ export class RebacTenantIsolationRepository {
         : null;
 
     if (normalizedIdemKey !== null) {
-      const existingRow = await this.db
-        .prepare(
-          `SELECT id, tenant_id, idempotency_key, object_type, object_id, relation,
-                  subject_type, subject_id, effect, status, audit_checksum, tuple_hmac,
-                  version, created_at, updated_at, deleted_at
-           FROM f09_rebac_tuples
-           WHERE tenant_id = ?1 AND idempotency_key = ?2`,
-        )
-        .bind(tenantId, normalizedIdemKey)
-        .first<RebacTupleRow>();
-
-      if (existingRow) {
-        const existingTuple = mapTupleRow(existingRow);
-        await this.appendUsageLedger(
-          tenantId,
-          existingTuple.id,
-          'create_tuple_replay',
-          started,
-        );
-        return { tuple: existingTuple, replayed: true };
-      }
+      const replay = await this.findReplay(tenantId, normalizedIdemKey);
+      if (replay) return replay;
     }
 
     const id = `tup_${crypto.randomUUID()}`;
@@ -298,7 +258,7 @@ export class RebacTenantIsolationRepository {
       deletedAt,
     });
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f09_rebac_tuples
          (id, tenant_id, idempotency_key, object_type, object_id, relation,
@@ -323,10 +283,19 @@ export class RebacTenantIsolationRepository {
         nowIso,
         nowIso,
         deletedAt,
-      )
-      .run();
+      );
 
-    await this.appendUsageLedger(tenantId, id, 'create_tuple', started);
+    try {
+      if (!await this.mutate(insert, tenantId, id, 'create_tuple', started)) {
+        throw new Error('ReBAC tuple was not stored.');
+      }
+    } catch (err) {
+      if (normalizedIdemKey !== null) {
+        const replay = await this.findReplay(tenantId, normalizedIdemKey);
+        if (replay) return replay;
+      }
+      throw err;
+    }
 
     return {
       tuple: {
@@ -426,7 +395,7 @@ export class RebacTenantIsolationRepository {
       deletedAt: null,
     });
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f09_rebac_tuples
          SET relation = ?1, effect = ?2, status = ?3, audit_checksum = ?4,
@@ -444,18 +413,11 @@ export class RebacTenantIsolationRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
+      );
 
-    if (
-      updateResult.meta &&
-      typeof updateResult.meta.changes === 'number' &&
-      updateResult.meta.changes === 0
-    ) {
+    if (!await this.mutate(update, tenantId, id, 'update_tuple', started)) {
       throw new RebacConflictError(id, input.expectedVersion, existing.version);
     }
-
-    await this.appendUsageLedger(tenantId, id, 'update_tuple', started);
 
     return {
       ...existing,
@@ -499,12 +461,12 @@ export class RebacTenantIsolationRepository {
       deletedAt: nowIso,
     });
 
-    await this.db
+    const remove = this.db
       .prepare(
         `UPDATE f09_rebac_tuples
          SET status = ?1, deleted_at = ?2, updated_at = ?3, version = ?4,
              audit_checksum = ?5, tuple_hmac = ?6
-         WHERE tenant_id = ?7 AND id = ?8 AND deleted_at IS NULL`,
+         WHERE tenant_id = ?7 AND id = ?8 AND version = ?9 AND deleted_at IS NULL`,
       )
       .bind(
         nextStatus,
@@ -515,11 +477,12 @@ export class RebacTenantIsolationRepository {
         tupleHmac,
         tenantId,
         id,
-      )
-      .run();
+        existing.version,
+      );
 
-    // Immutable usage ledger: soft-delete appends a record and never removes prior entries.
-    await this.appendUsageLedger(tenantId, id, 'delete_tuple', started);
+    if (!await this.mutate(remove, tenantId, id, 'delete_tuple', started)) {
+      throw new RebacConflictError(id, existing.version, existing.version);
+    }
 
     return {
       ...existing,
@@ -536,74 +499,28 @@ export class RebacTenantIsolationRepository {
     tenantId: string,
     input: CheckPermissionInput,
   ): Promise<RebacEvaluationResult> {
-    const started = performance.now();
-    const res = await this.db
-      .prepare(
-        `SELECT id, tenant_id, idempotency_key, object_type, object_id, relation,
-                subject_type, subject_id, effect, status, audit_checksum, tuple_hmac,
-                version, created_at, updated_at, deleted_at
-         FROM f09_rebac_tuples
-         WHERE tenant_id = ?1 AND status = 'active' AND deleted_at IS NULL`,
-      )
-      .bind(tenantId)
-      .all<RebacTupleRow>();
-
-    const activeTuples = (res.results ?? []).map(mapTupleRow);
-    const result = evaluateRebacPermission(tenantId, activeTuples, input);
-
-    await this.appendUsageLedger(
-      tenantId,
-      result.matchedTupleIds[0] ?? null,
-      result.allowed ? 'check_permission_allow' : 'check_permission_deny',
-      started,
-    );
-
-    if (result.effect === 'deny') {
-      await this.recordIncident(tenantId, 'EXPLICIT_DENY', 'high', {
-        objectType: input.objectType,
-        objectId: input.objectId,
-        permission: input.permission,
-        subjectType: input.subjectType,
-        subjectId: input.subjectId,
-        matchedTupleIds: result.matchedTupleIds,
-        reason: result.reason,
-      });
-    } else if (!result.allowed) {
-      // Detect cross-tenant boundary probing without leaking foreign tenant data.
-      const crossTenantProbe = await this.db
-        .prepare(
-          `SELECT id
-           FROM f09_rebac_tuples
-           WHERE tenant_id != ?1 AND object_type = ?2 AND object_id = ?3
-             AND subject_type = ?4 AND subject_id = ?5 AND deleted_at IS NULL
-           LIMIT 1`,
-        )
-        .bind(
-          tenantId,
-          input.objectType,
-          input.objectId,
-          input.subjectType,
-          input.subjectId,
-        )
-        .first<{ id: string }>();
-
-      if (crossTenantProbe) {
-        await this.recordIncident(
-          tenantId,
-          'CROSS_TENANT_ACCESS_ATTEMPT',
-          'critical',
-          {
-            objectType: input.objectType,
-            objectId: input.objectId,
-            permission: input.permission,
-            subjectType: input.subjectType,
-            subjectId: input.subjectId,
-            reason: 'CROSS_TENANT_BOUNDARY_BLOCKED',
-          },
-        );
-      }
+    const res = await this.db.prepare(
+      `SELECT id, tenant_id, idempotency_key, object_type, object_id, relation,
+              subject_type, subject_id, effect, status, audit_checksum, tuple_hmac,
+              version, created_at, updated_at, deleted_at
+       FROM f09_rebac_tuples
+       WHERE tenant_id = ?1 AND status = 'active' AND deleted_at IS NULL
+         AND ((object_type = ?2 AND object_id = ?3)
+              OR (object_type = 'group' AND relation = 'member'))
+       LIMIT 1001`,
+    ).bind(tenantId, input.objectType, input.objectId).all<RebacTupleRow>();
+    if (!res.success || !res.results) throw new Error('ReBAC authority unavailable.');
+    if (res.results.length > 1000) {
+      return { allowed: false, effect: 'none', matchedTupleIds: [], reason: 'POLICY_LIMIT', depthReached: 0, cycleDetected: false, tenantId };
     }
-
-    return result;
+    if (res.results.some((row) => row.relation === 'parent' ||
+        !validateCreateTupleInput({
+          objectType: row.object_type, objectId: row.object_id, subjectType: row.subject_type,
+          subjectId: row.subject_id, relation: row.relation, effect: row.effect,
+        }).ok)) {
+      return { allowed: false, effect: 'none', matchedTupleIds: [], reason: 'UNSUPPORTED_POLICY', depthReached: 0, cycleDetected: false, tenantId };
+    }
+    // Never consult foreign tenants or write decisions in the authorization path.
+    return evaluateRebacPermission(tenantId, res.results.map(mapTupleRow), input);
   }
 }

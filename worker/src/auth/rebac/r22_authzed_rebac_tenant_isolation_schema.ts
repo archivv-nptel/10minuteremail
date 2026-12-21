@@ -353,7 +353,7 @@ function relationImpliesPermission(
   relation: RebacRelation,
   permission: RebacPermission,
 ): boolean {
-  return ROLE_PERMISSIONS[relation].has(permission);
+  return ROLE_PERMISSIONS[relation]?.has(permission) === true;
 }
 
 function subjectKey(subjectType: RebacSubjectType, subjectId: string): string {
@@ -409,7 +409,7 @@ export function evaluateRebacPermission(
       };
       if (tuple.effect === 'deny') {
         existing.hasDeny = true;
-      } else {
+      } else if (tuple.effect === 'allow') {
         existing.hasAllow = true;
       }
       groups.set(tuple.objectId, existing);
@@ -425,9 +425,9 @@ export function evaluateRebacPermission(
   let depthReached = 0;
   let cycleDetected = false;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (!current) break;
+  let incomplete = false;
+  for (let position = 0; position < queue.length; position += 1) {
+    const current = queue[position];
 
     const groups = membershipEdges.get(current.key);
     if (!groups) continue;
@@ -444,6 +444,7 @@ export function evaluateRebacPermission(
       }
       const nextDepth = current.depth + 1;
       if (nextDepth > effectiveMaxDepth) {
+        incomplete = true;
         continue;
       }
       visited.add(nextKey);
@@ -472,7 +473,7 @@ export function evaluateRebacPermission(
     if (!relationImpliesPermission(tuple.relation, input.permission)) {
       continue;
     }
-    if (tuple.effect === 'deny') {
+    if (tuple.effect !== 'allow') {
       matchedDenyIds.push(tuple.id);
     } else {
       matchedAllowIds.push(tuple.id);
@@ -489,6 +490,10 @@ export function evaluateRebacPermission(
       cycleDetected,
       tenantId,
     };
+  }
+
+  if (incomplete) {
+    return { allowed: false, effect: 'none', matchedTupleIds: [], reason: 'TRAVERSAL_LIMIT', depthReached, cycleDetected, tenantId };
   }
 
   if (matchedAllowIds.length > 0) {

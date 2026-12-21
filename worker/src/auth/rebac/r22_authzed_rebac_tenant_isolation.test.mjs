@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 import {
   RebacConflictError,
   RebacNotFoundError,
@@ -17,236 +19,81 @@ const HEX_64_PATTERN = /^[0-9a-f]{64}$/;
  * In-memory D1Database test double backing `f09_rebac_tuples`,
  * `f09_reliability_incidents`, and `f09_rebac_usage_ledger`.
  */
-function createMockD1() {
-  const tuples = [];
-  const incidents = [];
-  const usageLedger = [];
-
-  function normalizeSql(sql) {
-    return sql.replace(/\s+/g, ' ').trim();
-  }
-
-  function prepare(rawSql) {
-    const sql = normalizeSql(rawSql);
-    let params = [];
-
-    const stmt = {
-      bind(...args) {
-        params = args;
-        return stmt;
-      },
-
-      async run() {
-        if (sql.startsWith('INSERT INTO f09_rebac_tuples')) {
-          tuples.push({
-            id: params[0],
-            tenant_id: params[1],
-            idempotency_key: params[2],
-            object_type: params[3],
-            object_id: params[4],
-            relation: params[5],
-            subject_type: params[6],
-            subject_id: params[7],
-            effect: params[8],
-            status: params[9],
-            audit_checksum: params[10],
-            tuple_hmac: params[11],
-            version: params[12],
-            created_at: params[13],
-            updated_at: params[14],
-            deleted_at: params[15],
-          });
-          return { success: true, meta: { changes: 1 } };
-        }
-
-        if (sql.startsWith('INSERT INTO f09_rebac_usage_ledger')) {
-          usageLedger.push({
-            id: params[0],
-            tenant_id: params[1],
-            tuple_id: params[2],
-            action: params[3],
-            latency_ms: params[4],
-            created_at: params[5],
-          });
-          return { success: true, meta: { changes: 1 } };
-        }
-
-        if (sql.startsWith('INSERT INTO f09_reliability_incidents')) {
-          incidents.push({
-            id: params[0],
-            tenant_id: params[1],
-            incident_type: params[2],
-            severity: params[3],
-            details_json: params[4],
-            resolved_at: params[5],
-            created_at: params[6],
-          });
-          return { success: true, meta: { changes: 1 } };
-        }
-
-        if (
-          sql.startsWith(
-            'UPDATE f09_rebac_tuples SET relation = ?1, effect = ?2, status = ?3',
-          )
-        ) {
-          const [
-            relation,
-            effect,
-            status,
-            auditChecksum,
-            tupleHmac,
-            version,
-            updatedAt,
-            tenantId,
-            id,
-            expectedVersion,
-          ] = params;
-          const row = tuples.find(
-            (t) =>
-              t.tenant_id === tenantId &&
-              t.id === id &&
-              t.version === expectedVersion &&
-              t.deleted_at === null,
-          );
-          if (!row) {
-            return { success: true, meta: { changes: 0 } };
-          }
-          row.relation = relation;
-          row.effect = effect;
-          row.status = status;
-          row.audit_checksum = auditChecksum;
-          row.tuple_hmac = tupleHmac;
-          row.version = version;
-          row.updated_at = updatedAt;
-          return { success: true, meta: { changes: 1 } };
-        }
-
-        if (
-          sql.startsWith(
-            'UPDATE f09_rebac_tuples SET status = ?1, deleted_at = ?2',
-          )
-        ) {
-          const [
-            status,
-            deletedAt,
-            updatedAt,
-            version,
-            auditChecksum,
-            tupleHmac,
-            tenantId,
-            id,
-          ] = params;
-          const row = tuples.find(
-            (t) =>
-              t.tenant_id === tenantId && t.id === id && t.deleted_at === null,
-          );
-          if (!row) {
-            return { success: true, meta: { changes: 0 } };
-          }
-          row.status = status;
-          row.deleted_at = deletedAt;
-          row.updated_at = updatedAt;
-          row.version = version;
-          row.audit_checksum = auditChecksum;
-          row.tuple_hmac = tupleHmac;
-          return { success: true, meta: { changes: 1 } };
-        }
-
-        throw new Error(`Unhandled run SQL in mock D1: ${sql}`);
-      },
-
-      async first() {
-        if (
-          sql.includes('FROM f09_rebac_tuples') &&
-          sql.includes('WHERE tenant_id = ?1 AND idempotency_key = ?2')
-        ) {
-          const [tenantId, idemKey] = params;
-          const row = tuples.find(
-            (t) => t.tenant_id === tenantId && t.idempotency_key === idemKey,
-          );
-          return row ? { ...row } : null;
-        }
-
-        if (
-          sql.includes('FROM f09_rebac_tuples') &&
-          sql.includes('WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL')
-        ) {
-          const [tenantId, id] = params;
-          const row = tuples.find(
-            (t) =>
-              t.tenant_id === tenantId && t.id === id && t.deleted_at === null,
-          );
-          return row ? { ...row } : null;
-        }
-
-        if (
-          sql.includes('FROM f09_rebac_tuples') &&
-          sql.includes('WHERE tenant_id != ?1 AND object_type = ?2')
-        ) {
-          const [tenantId, objectType, objectId, subjectType, subjectId] =
-            params;
-          const row = tuples.find(
-            (t) =>
-              t.tenant_id !== tenantId &&
-              t.object_type === objectType &&
-              t.object_id === objectId &&
-              t.subject_type === subjectType &&
-              t.subject_id === subjectId &&
-              t.deleted_at === null,
-          );
-          return row ? { id: row.id } : null;
-        }
-
-        throw new Error(`Unhandled first SQL in mock D1: ${sql}`);
-      },
-
-      async all() {
-        if (
-          sql.includes('FROM f09_rebac_tuples') &&
-          sql.includes('WHERE tenant_id = ?1 AND deleted_at IS NULL') &&
-          sql.includes('LIMIT ?2')
-        ) {
-          const [tenantId, limit] = params;
-          const results = tuples
-            .filter((t) => t.tenant_id === tenantId && t.deleted_at === null)
-            .sort((a, b) => b.created_at.localeCompare(a.created_at))
-            .slice(0, limit)
-            .map((t) => ({ ...t }));
-          return { success: true, results };
-        }
-
-        if (
-          sql.includes('FROM f09_rebac_tuples') &&
-          sql.includes(
-            "WHERE tenant_id = ?1 AND status = 'active' AND deleted_at IS NULL",
-          )
-        ) {
-          const [tenantId] = params;
-          const results = tuples
-            .filter(
-              (t) =>
-                t.tenant_id === tenantId &&
-                t.status === 'active' &&
-                t.deleted_at === null,
-            )
-            .map((t) => ({ ...t }));
-          return { success: true, results };
-        }
-
-        throw new Error(`Unhandled all SQL in mock D1: ${sql}`);
-      },
-    };
-
-    return stmt;
-  }
-
+// Run the repository SQL against SQLite, with D1-style ordered transactional batches.
+function createTestD1(context) {
+  const db = new DatabaseSync(':memory:');
+  context.after(() => db.close());
+  db.exec(readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8'));
   return {
-    db: { prepare },
-    tables: { tuples, incidents, usageLedger },
+    fetchAll: (table) => db.prepare(`SELECT * FROM ${table}`).all(),
+    exec: (sql) => db.exec(sql),
+    count: (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      let args = {};
+      return {
+        bind(...values) {
+          args = Object.fromEntries(values.map((value, index) => [`?${index + 1}`, value]));
+          return this;
+        },
+        async first() { return stmt.get(args) ?? null; },
+        async all() { return { success: true, results: stmt.all(args) }; },
+        run() { return { success: true, meta: { changes: Number(stmt.run(args).changes) } }; },
+      };
+    },
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((stmt) => stmt.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
   };
 }
 
+
+
 describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
+  it('records concurrent same-key writes once and rolls back policy if auditing fails', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
+    const input = { objectType: 'mailbox', objectId: 'fixture', subjectType: 'user', subjectId: 'person', relation: 'viewer' };
+    const results = await Promise.all(Array.from({ length: 8 }, () => repo.createTuple('a', 'admin', input, 'fixture')));
+    assert.equal(new Set(results.map((result) => result.tuple.id)).size, 1);
+    assert.equal(db.count('f09_rebac_usage_ledger'), 1);
+    db.exec(`CREATE TRIGGER fail_policy_usage BEFORE INSERT ON f09_rebac_usage_ledger
+      BEGIN SELECT RAISE(ABORT, 'fixture audit write failed'); END;`);
+    const id = results[0].tuple.id;
+    await assert.rejects(repo.updateTuple('a', 'admin', id, { expectedVersion: 1, effect: 'deny' }), /fixture audit write failed/);
+    await assert.rejects(repo.deleteTuple('a', 'admin', id), /fixture audit write failed/);
+    assert.equal((await repo.getTuple('a', id)).version, 1);
+    assert.equal((await repo.checkPermission('a', { ...input, permission: 'read' })).allowed, true);
+    assert.equal(db.count('f09_rebac_usage_ledger'), 1);
+  });
+
+  it('denies rather than evaluating a truncated or unsupported policy', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
+    const input = { objectType: 'mailbox', objectId: 'fixture', subjectType: 'user', subjectId: 'person', relation: 'viewer' };
+    const { tuple } = await repo.createTuple('a', 'admin', input, 'fixture');
+    await repo.createTuple('a', 'admin', { ...input, relation: 'parent' }, 'unmapped');
+    const check = () => repo.checkPermission('a', { ...input, permission: 'read' });
+    assert.equal((await check()).reason, 'UNSUPPORTED_POLICY');
+    db.exec(`DELETE FROM f09_rebac_tuples WHERE relation = 'parent';
+      WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM counter WHERE n < 1000)
+      INSERT INTO f09_rebac_tuples
+      SELECT 'extra-' || n, tenant_id, NULL, object_type, object_id, relation, subject_type,
+        subject_id, effect, status, audit_checksum, tuple_hmac, version, created_at, updated_at, deleted_at
+      FROM f09_rebac_tuples, counter WHERE id = '${tuple.id}';`);
+    const oversized = await check();
+    assert.equal(oversized.allowed, false);
+    assert.equal(oversized.reason, 'POLICY_LIMIT');
+  });
+
   it('validates create, update, and checkPermission inputs strictly', () => {
     const validCreate = validateCreateTupleInput({
       objectType: 'mailbox',
@@ -289,9 +136,9 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(badCheck.ok, false);
   });
 
-  it('grants direct permissions and computes real WebCrypto SHA-256 & HMAC-SHA256', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('grants direct permissions and computes real WebCrypto SHA-256 & HMAC-SHA256', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     const { tuple, replayed } = await repo.createTuple('tenant-a', 'actor-1', {
       objectType: 'mailbox',
@@ -331,9 +178,9 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(writeRes.effect, 'none');
   });
 
-  it('enforces role hierarchy (owner > editor > viewer)', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('enforces role hierarchy (owner > editor > viewer)', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     await repo.createTuple('tenant-h', 'actor-1', {
       objectType: 'vault',
@@ -434,9 +281,9 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     );
   });
 
-  it('resolves transitive group membership with cycle guard and bounded max depth 5', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('resolves transitive group membership with cycle guard and bounded max depth 5', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     // Build cycle: user-1 -> g1 -> g2 -> g1, plus g2 -> domain:d-1 as editor
     await repo.createTuple('tenant-g', 'actor-1', {
@@ -515,7 +362,8 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
       subjectType: 'user',
       subjectId: 'u-deep',
     });
-    assert.equal(depth5.allowed, true);
+    assert.equal(depth5.allowed, false);
+    assert.equal(depth5.reason, 'TRAVERSAL_LIMIT');
     assert.equal(depth5.depthReached, 5);
 
     const depth6 = evaluateRebacPermission('tenant-depth', chainTuples, {
@@ -529,9 +377,9 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(depth6.depthReached, 5);
   });
 
-  it('enforces explicit deny override and records a reliability incident', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('enforces explicit deny override without writing a decision or incident', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     await repo.createTuple('tenant-d', 'actor-1', {
       objectType: 'mailbox',
@@ -562,15 +410,12 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(result.reason, 'EXPLICIT_DENY_OVERRIDE');
     assert.deepEqual(result.matchedTupleIds, [denyCreated.tuple.id]);
 
-    assert.equal(mock.tables.incidents.length, 1);
-    assert.equal(mock.tables.incidents[0].tenant_id, 'tenant-d');
-    assert.equal(mock.tables.incidents[0].incident_type, 'EXPLICIT_DENY');
-    assert.equal(mock.tables.incidents[0].severity, 'high');
+    assert.equal(db.count('f09_reliability_incidents'), 0);
   });
 
-  it('enforces strict cross-tenant isolation and logs cross-boundary attempts', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('enforces strict cross-tenant isolation without querying or recording foreign matches', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     const { tuple } = await repo.createTuple('tenant-alpha', 'actor-a', {
       objectType: 'vault',
@@ -585,7 +430,7 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(await repo.getTuple('tenant-beta', tuple.id), null);
     assert.equal((await repo.listTuples('tenant-beta')).length, 0);
 
-    // Cross-tenant checkPermission fails closed and records incident
+    // Cross-tenant checkPermission fails closed.
     const crossCheck = await repo.checkPermission('tenant-beta', {
       objectType: 'vault',
       objectId: 'vault-99',
@@ -596,18 +441,12 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(crossCheck.allowed, false);
     assert.equal(crossCheck.effect, 'none');
 
-    assert.equal(mock.tables.incidents.length, 1);
-    assert.equal(mock.tables.incidents[0].tenant_id, 'tenant-beta');
-    assert.equal(
-      mock.tables.incidents[0].incident_type,
-      'CROSS_TENANT_ACCESS_ATTEMPT',
-    );
-    assert.equal(mock.tables.incidents[0].severity, 'critical');
+    assert.equal(db.count('f09_reliability_incidents'), 0);
   });
 
-  it('replays idempotent tuple creation per tenant without duplicating rows', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('replays idempotent tuple creation per tenant without duplicating rows', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     const first = await repo.createTuple(
       'tenant-idem',
@@ -639,7 +478,7 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     assert.equal(first.replayed, false);
     assert.equal(replay.replayed, true);
     assert.equal(replay.tuple.id, first.tuple.id);
-    assert.equal(mock.tables.tuples.length, 1);
+    assert.equal(db.count('f09_rebac_tuples'), 1);
 
     // Same idempotency key in a different tenant creates a distinct tuple
     const otherTenant = await repo.createTuple(
@@ -657,12 +496,12 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     );
     assert.equal(otherTenant.replayed, false);
     assert.notEqual(otherTenant.tuple.id, first.tuple.id);
-    assert.equal(mock.tables.tuples.length, 2);
+    assert.equal(db.count('f09_rebac_tuples'), 2);
   });
 
-  it('enforces optimistic locking (409 RebacConflictError) and 404 RebacNotFoundError', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('enforces optimistic locking (409 RebacConflictError) and 404 RebacNotFoundError', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     const { tuple } = await repo.createTuple('tenant-opt', 'actor-1', {
       objectType: 'domain',
@@ -711,9 +550,9 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     );
   });
 
-  it('soft-deletes tuples while preserving the immutable usage ledger', async () => {
-    const mock = createMockD1();
-    const repo = new RebacTenantIsolationRepository(mock.db, SIGNING_SECRET);
+  it('soft-deletes tuples while preserving the immutable usage ledger', async (t) => {
+    const db = createTestD1(t);
+    const repo = new RebacTenantIsolationRepository(db, SIGNING_SECRET);
 
     const { tuple } = await repo.createTuple('tenant-del', 'actor-1', {
       objectType: 'mailbox',
@@ -751,13 +590,8 @@ describe('R25-F09 R22 Authzed ReBAC & Tenant Isolation (Layer 2)', () => {
     });
     assert.equal(afterCheck.allowed, false);
 
-    // Immutable usage ledger retains create, check(allow), delete, and check(deny)
-    const actions = mock.tables.usageLedger.map((r) => r.action);
-    assert.deepEqual(actions, [
-      'create_tuple',
-      'check_permission_allow',
-      'delete_tuple',
-      'check_permission_deny',
-    ]);
+    // Only committed writes affect usage.
+    const actions = db.fetchAll('f09_rebac_usage_ledger').map((r) => r.action).sort();
+    assert.deepEqual(actions, ['create_tuple', 'delete_tuple']);
   });
 });
