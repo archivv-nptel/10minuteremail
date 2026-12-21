@@ -127,6 +127,9 @@ export function validateCreateExtractionRequest(
     typeof headerIdempotencyKey === 'string' ? headerIdempotencyKey.trim() : '';
   const bodyKey =
     typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    details.push('Idempotency-Key header and body idempotencyKey must match when both are provided');
+  }
   const resolvedIdempotencyKey = headerKey.length > 0 ? headerKey : bodyKey;
   if (
     resolvedIdempotencyKey.length === 0 ||

@@ -687,10 +687,18 @@ export class OtpInvoiceExtractionRepository {
   public async getHealth(tenantId: string): Promise<RepositoryHealthResult> {
     const startMs = performance.now();
     const totalExtractions = await this.getUsageCount(tenantId);
-    const degraded = this.degradedTenants.has(tenantId);
-    const storageMode = this.getStorageModeForTenant(tenantId);
+    let storageMode = this.getStorageModeForTenant(tenantId);
+    if (this.db && storageMode === 'd1') {
+      try {
+        await this.db.prepare(
+          'SELECT id FROM prod_r25_f03_extractions WHERE tenant_id = ? LIMIT 1',
+        ).bind(tenantId).first();
+      } catch {
+        storageMode = 'local_fallback';
+      }
+    }
     return {
-      status: degraded ? 'degraded' : 'healthy',
+      status: storageMode === 'd1' ? 'healthy' : 'degraded',
       storageMode,
       totalExtractions,
       serverLatencyMs: measureLatencyMs(startMs),

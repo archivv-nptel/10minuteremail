@@ -1,5 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
 import { signProdAuthToken } from '../../auth/prod_auth_guard.ts';
 import {
   OtpInvoiceExtractionRepository,
@@ -572,4 +574,29 @@ test('fails closed without an explicitly configured extraction audit key', async
   assert.equal(extraction.invoiceNumber, 'INV-023');
   assert.equal(await verifyAuditSealHmacSha256(extraction, TEST_AUDIT_SECRET), true);
   await assert.rejects(verifyAuditSealHmacSha256(extraction), /AUDIT_SECRET_UNAVAILABLE/);
+});
+
+test('only reports durable health when both extraction tables exist and rejects conflicting keys', async () => {
+  const path = `${R25_F03_ROUTE_BASE}/health`;
+  const headers = await authHeaders('tenant-invoice-fixture', ['editor'], 'fixture', {
+    'idempotency-key': 'invoice-header-key',
+  });
+  const memory = createTestApp().app;
+  assert.equal((await (await memory.request(path, { headers })).json()).status, 'degraded');
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f03-otp-invoice-extraction.sql', import.meta.url), 'utf8'));
+  const { app } = createTestApp({ db });
+  assert.equal((await (await app.request(path, { headers })).json()).storageMode, 'd1');
+  const res = await app.request(`${R25_F03_ROUTE_BASE}/extractions`, {
+    method: 'POST', headers, body: JSON.stringify({
+      mailboxId: 'invoice-fixture', subject: 'Invoice INV-023', bodyText: 'Total Due: USD 25.00',
+      idempotencyKey: 'different-body-key',
+    }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f03_extractions').first('count'), 0);
+  db.exec('DROP TABLE prod_r25_f03_extractions');
+  const unavailable = await (await app.request(path, { headers })).json();
+  assert.equal(unavailable.status, 'degraded');
+  assert.equal(unavailable.storageMode, 'local_fallback');
 });
