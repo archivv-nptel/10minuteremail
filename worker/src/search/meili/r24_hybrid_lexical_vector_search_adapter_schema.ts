@@ -504,8 +504,9 @@ export function validateHybridSearchInput(
 
 export function tokenizeText(text: string): string[] {
   return text
+    .normalize("NFC")
     .toLowerCase()
-    .split(/[^a-z0-9]+/u)
+    .split(/[^\p{L}\p{M}\p{N}]+/u)
     .filter((token) => token.length > 0);
 }
 
@@ -604,7 +605,7 @@ export function rankHybridDocuments(
     };
   });
 
-  const lexicalSorted = [...candidates].sort((a, b) => {
+  const lexicalSorted = candidates.filter((item) => item.bm25Score > 0).sort((a, b) => {
     if (b.bm25Score !== a.bm25Score) {
       return b.bm25Score - a.bm25Score;
     }
@@ -615,7 +616,7 @@ export function rankHybridDocuments(
   }
 
   if (normalizedQueryVector !== null) {
-    const vectorSorted = [...candidates].sort((a, b) => {
+    const vectorSorted = candidates.filter((item) => item.vectorScore > 0).sort((a, b) => {
       if (b.vectorScore !== a.vectorScore) {
         return b.vectorScore - a.vectorScore;
       }
@@ -627,16 +628,13 @@ export function rankHybridDocuments(
     for (let i = 0; i < vectorSorted.length; i += 1) {
       vectorSorted[i].vectorRank = i + 1;
     }
-  } else {
-    for (let i = 0; i < candidates.length; i += 1) {
-      candidates[i].vectorRank = candidates[i].lexicalRank;
-    }
   }
 
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
     candidate.rrfScore =
-      1 / (rrfK + candidate.lexicalRank) + 1 / (rrfK + candidate.vectorRank);
+      (candidate.lexicalRank > 0 ? 1 / (rrfK + candidate.lexicalRank) : 0)
+      + (candidate.vectorRank > 0 ? 1 / (rrfK + candidate.vectorRank) : 0);
   }
 
   candidates.sort((a, b) => {
@@ -652,7 +650,7 @@ export function rankHybridDocuments(
     return a.doc.id.localeCompare(b.doc.id);
   });
 
-  return candidates.slice(0, topK).map((candidate) => ({
+  return candidates.filter((candidate) => candidate.rrfScore > 0).slice(0, topK).map((candidate) => ({
     id: candidate.doc.id,
     indexName: candidate.doc.indexName,
     documentId: candidate.doc.documentId,

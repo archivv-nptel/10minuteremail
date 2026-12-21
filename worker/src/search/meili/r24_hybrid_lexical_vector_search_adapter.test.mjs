@@ -373,7 +373,8 @@ test("BM25 + quantized vector RRF fusion ranks hybrid matches ahead of single-si
   assert.ok(ranked[0].vectorScore > 0.9);
 
   for (const item of ranked) {
-    const expectedRrf = 1 / (60 + item.lexicalRank) + 1 / (60 + item.vectorRank);
+    const expectedRrf = (item.lexicalRank ? 1 / (60 + item.lexicalRank) : 0)
+      + (item.vectorRank ? 1 / (60 + item.vectorRank) : 0);
     assert.ok(Math.abs(item.rrfScore - expectedRrf) < 1e-12);
   }
 });
@@ -629,4 +630,32 @@ test("local search fails without returning partial results when its tenant corpu
     () => repo.hybridSearch("tenant-a", { ...input, indexName: "small" }),
     { code: "LOCAL_CORPUS_LIMIT" },
   );
+});
+
+test("local SQLite search matches Bengali text and excludes documents with no positive signal", async () => {
+  const { createSqliteD1Database } = await import("../../core/test_d1_helper.mjs");
+  const { readFileSync } = await import("node:fs");
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL("../../../../db/migrations/r25-f14_r24_hybrid_lexical_vector_search_adapter.sql", import.meta.url), "utf8"));
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  const fixtures = [
+    ["bn", "বাংলা বার্তা", [0, 1, 0, 0]],
+    ["opposite", "Other", [-1, 0, 0, 0]],
+    ["aligned", "Elsewhere", [1, 0, 0, 0]],
+    ["wrong-dimension", "Different", [1, 0, 0, 0, 0]],
+  ];
+  for (const [documentId, title, vector] of fixtures) {
+    await repo.indexDocument("tenant-search", "test-actor", {
+      indexName: "test", documentId, title, vector, bodyText: "Synthetic fixture",
+    });
+  }
+  const query = { queryText: "বার্তা", rrfK: 60, topK: 10 };
+  const lexical = await repo.hybridSearch("tenant-search", query);
+  assert.deepEqual(lexical.results.map((r) => r.documentId), ["bn"]);
+  assert.equal(lexical.results[0].vectorRank, 0);
+  const hybrid = await repo.hybridSearch("tenant-search", { ...query, queryVector: [1, 0, 0, 0] });
+  assert.deepEqual(hybrid.results.map((r) => r.documentId).sort(), ["aligned", "bn"]);
+  assert.equal(hybrid.results.find((r) => r.documentId === "aligned").lexicalRank, 0);
+  assert.equal(hybrid.totalCandidates, 4);
+  assert.deepEqual((await repo.hybridSearch("tenant-search", { ...query, queryText: "unseen" })).results, []);
 });
