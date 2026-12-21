@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import MimeSmimeParserPanel, { type MimeJobRow } from '../components/prod/MimeSmimeParserPanel.vue';
 import {
   createProdSuiteClient,
   ProdApiError,
@@ -202,10 +203,21 @@ const domainForm = reactive({
   targetRoute: '',
 });
 
-const mimeForm = reactive({
-  subject: '',
-  rawMime: '',
-});
+const mimeJobs = ref<MimeJobRow[]>([]);
+const mimeUsage = ref(0);
+let mimeListGeneration = 0;
+watch(() => [auth.mode, auth.token, activeTab.value] as const, () => {
+  mimeListGeneration += 1;
+  mimeJobs.value = [];
+  mimeUsage.value = 0;
+  if (activeTab.value === 'mimeParser') {
+    items.value = [];
+    errorState.value = null;
+    viewState.value = 'empty';
+  }
+}, { flush: 'sync' });
+
+const mimeForm = reactive({ rawMime: '' });
 
 const otpForm = reactive({
   sender: '',
@@ -659,7 +671,16 @@ async function loadActiveFeature(): Promise<void> {
     let response: unknown;
     switch (activeTab.value) {
       case 'domains': response = await client.value.listDomains(creds); break;
-      case 'mimeParser': response = await client.value.listMimeJobs(creds); break;
+      case 'mimeParser': {
+        const generation = ++mimeListGeneration;
+        try {
+          const data = await client.value.listMimeJobs(creds);
+          if (generation === mimeListGeneration) applyMimeJobs(data);
+        } catch (err: unknown) {
+          if (generation === mimeListGeneration) captureError(err);
+        }
+        return;
+      }
       case 'otpExtract': response = await client.value.listOtpExtractions(creds); break;
       case 'e2eeVault': response = await client.value.listVaultItems(creds); break;
       case 'dnsAuth': response = await client.value.listDnsPolicies(creds); break;
@@ -745,6 +766,57 @@ async function loadActiveFeature(): Promise<void> {
   }
 }
 
+function applyMimeJobs(response: unknown): void {
+  if (!isRecordObject(response) || !Array.isArray(response.jobs)) {
+    if (isRecordObject(response) && Array.isArray(response.items)) {
+      mimeJobs.value = [];
+      mimeUsage.value = 0;
+      applyListResponse(response);
+      return;
+    }
+    throw new Error('Invalid MIME jobs response');
+  }
+  const rows: MimeJobRow[] = [];
+  for (const job of response.jobs) {
+    if (!isRecordObject(job) || typeof job.id !== 'string' || typeof job.subject !== 'string' ||
+        typeof job.sender !== 'string' || typeof job.partCount !== 'number' ||
+        typeof job.attachmentCount !== 'number' || typeof job.version !== 'number' ||
+        (job.status !== 'completed' && job.status !== 'archived' && job.status !== 'quarantined')) {
+      throw new Error('Invalid MIME job record');
+    }
+    rows.push({
+      id: job.id, subject: job.subject, sender: job.sender, partCount: job.partCount,
+      attachmentCount: job.attachmentCount, version: job.version, status: job.status,
+      smimeVerified: isRecordObject(job.smime) && job.smime.verified === true,
+    });
+  }
+  mimeJobs.value = rows;
+  const usage = response.usage;
+  mimeUsage.value = isRecordObject(usage) && typeof usage.totalParsedMessages === 'number'
+    ? usage.totalParsedMessages : 0;
+  applyListResponse({ ...response, items: rows });
+}
+
+async function archiveMimeJob(job: { id: string; expectedVersion: number }): Promise<void> {
+  if (actionInFlight.value) return;
+  actionInFlight.value = true;
+  try {
+    await client.value.updateMimeJob(getCredentials(), job.id, {
+      status: 'archived', expectedVersion: job.expectedVersion,
+    });
+    await loadActiveFeature();
+  } catch (err: unknown) {
+    captureError(err);
+  } finally {
+    actionInFlight.value = false;
+  }
+}
+
+function deleteMimePanelJob(id: string): void {
+  const record = items.value.find((item) => item.id === id);
+  if (record && !actionInFlight.value) void handleDelete(record);
+}
+
 async function handleCreate(): Promise<void> {
   actionInFlight.value = true;
   errorState.value = null;
@@ -779,10 +851,9 @@ async function handleCreate(): Promise<void> {
       case 'mimeParser':
         await client.value.parseMime(
           creds,
-          { subject: mimeForm.subject.trim(), rawMime: mimeForm.rawMime },
+          { rawMime: mimeForm.rawMime },
           idempotencyKey
         );
-        mimeForm.subject = '';
         mimeForm.rawMime = '';
         break;
       case 'otpExtract':
@@ -1487,7 +1558,7 @@ function getDefaultPatchPayload(record: ProdRecord): Record<string, unknown> {
   const expectedVersion = record.version;
   switch (activeTab.value) {
     case 'domains': return { expectedVersion, status: record.status === 'active' ? 'verified' : 'active' };
-    case 'mimeParser': return { expectedVersion, status: 'verified' };
+    case 'mimeParser': return { expectedVersion, status: 'archived' };
     case 'otpExtract': return { expectedVersion, status: 'confirmed' };
     case 'e2eeVault': return { expectedVersion, label: `${record.title} (v${expectedVersion + 1})` };
     case 'dnsAuth': return { expectedVersion, dmarcPolicy: 'reject' };
@@ -2137,7 +2208,17 @@ async function handleStreamProgress(): Promise<void> {
         data-testid="healthy-state"
         class="records-section"
       >
-        <table class="records-table">
+        <MimeSmimeParserPanel
+          v-if="activeTab === 'mimeParser' && mimeJobs.length > 0"
+          :state="isDegraded ? 'degraded' : 'healthy'"
+          :jobs="mimeJobs"
+          :total-parsed-messages="mimeUsage"
+          :busy="actionInFlight"
+          @refresh="loadActiveFeature"
+          @archive="archiveMimeJob"
+          @delete="deleteMimePanelJob"
+        />
+        <table v-else class="records-table">
           <thead>
             <tr>
               <th scope="col">ID</th>
@@ -2363,10 +2444,6 @@ async function handleStreamProgress(): Promise<void> {
           </template>
 
           <template v-else-if="activeTab === 'mimeParser'">
-            <div class="form-field">
-              <label for="f02-subject">MIME Subject</label>
-              <input id="f02-subject" v-model="mimeForm.subject" type="text" required placeholder="Signed Invoice #1042" />
-            </div>
             <div class="form-field">
               <label for="f02-raw-mime">Raw MIME / S/MIME Body</label>
               <textarea id="f02-raw-mime" v-model="mimeForm.rawMime" rows="4" required placeholder="Content-Type: multipart/signed; ..." />

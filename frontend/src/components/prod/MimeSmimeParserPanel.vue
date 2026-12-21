@@ -17,10 +17,12 @@ const props = defineProps<{
   jobs: MimeJobRow[];
   totalParsedMessages: number;
   error?: ProdPanelError | null;
+  busy?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'refresh'): void;
+  (e: 'delete', id: string): void;
   (e: 'archive', payload: { id: string; expectedVersion: number }): void;
 }>();
 </script>
@@ -29,7 +31,7 @@ const emit = defineEmits<{
   <section
     class="prod-panel"
     role="region"
-    aria-label="Rust WASM MIME and S/MIME Parser"
+    aria-label="MIME and S/MIME Parser"
     :aria-busy="props.state === 'loading'"
   >
     <header class="prod-panel__header">
@@ -87,9 +89,14 @@ const emit = defineEmits<{
               <button
                 type="button"
                 :aria-label="`Archive ${job.subject}`"
+                :disabled="props.busy || job.status === 'archived'"
                 @click="emit('archive', { id: job.id, expectedVersion: job.version })"
               >
                 Archive
+              </button>
+              <button type="button" :aria-label="`Delete ${job.subject}`"
+                :disabled="props.busy" @click="emit('delete', job.id)">
+                Delete
               </button>
             </td>
           </tr>
