@@ -15,3 +15,10 @@ authorized source according to the deployment's retention policy.
 
 This PR has not registered the extraction routes in the production Worker.
 The service regression uses a synthetic invoice and does not send it anywhere.
+
+The service is invoice-only. It does not extract login or verification codes,
+and explicit `otpCode` fields in create/update requests are rejected. Newly
+created rows keep the legacy OTP column null for schema compatibility. The
+stored digest for a new row covers invoice metadata, not the original message.
+API responses and the panel do not expose stored codes or digests. Existing
+rows are not migrated or bulk-deleted by this change.

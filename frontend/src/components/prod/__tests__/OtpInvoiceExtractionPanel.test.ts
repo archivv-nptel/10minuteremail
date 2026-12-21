@@ -33,17 +33,15 @@ function mountPanel(props: {
 
 const SAMPLE_ITEMS: ReadonlyArray<OtpInvoiceExtractionItem> = [
   {
+    ...{ otpCode: '482910' }, // legacy fixture must not render
     id: 'ext_001',
     mailboxId: 'mbx-billing-01',
-    otpCode: '482910',
     invoiceNumber: 'INV-2026-8841',
     invoiceTotalCents: 124950,
     currency: 'USD',
     lamportClock: 3,
     confidence: 0.94,
     version: 2,
-    auditChecksum:
-      'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
     updatedAt: '2026-12-18T12:00:00.000Z',
   },
 ];
@@ -54,7 +52,7 @@ describe('OtpInvoiceExtractionPanel', () => {
     const region = mounted.container.querySelector('section[role="region"]');
     expect(region).not.toBeNull();
     expect(region?.getAttribute('aria-label')).toBe(
-      'Structured OTP and Invoice Extraction',
+      'Invoice Extraction',
     );
 
     const loading = mounted.container.querySelector('[data-testid="state-loading"]');
@@ -69,7 +67,7 @@ describe('OtpInvoiceExtractionPanel', () => {
     const empty = mounted.container.querySelector('[data-testid="state-empty"]');
     expect(empty).not.toBeNull();
     expect(empty?.getAttribute('role')).toBe('status');
-    expect(empty?.textContent).toContain('No OTP or invoice extractions found');
+    expect(empty?.textContent).toContain('No invoice extractions found');
     mounted.unmount();
   });
 
@@ -126,7 +124,7 @@ describe('OtpInvoiceExtractionPanel', () => {
     const row = mounted.container.querySelector('[data-testid="extraction-row-ext_001"]');
     expect(row).not.toBeNull();
     expect(row?.textContent).toContain('mbx-billing-01');
-    expect(row?.textContent).toContain('482910');
+    expect(row?.textContent).not.toContain('482910');
     expect(row?.textContent).toContain('INV-2026-8841');
     expect(row?.textContent).toContain('USD 1249.50');
     expect(row?.textContent).toContain('94%');

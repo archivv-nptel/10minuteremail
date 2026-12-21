@@ -69,9 +69,7 @@ async function parseJsonBodySafe(
 }
 
 function publicExtraction(record: ExtractionRecord) {
-  if (record.otpCode === null) return record;
-  // Historical rows can include credentials. Expose neither the credential
-  // nor digests that incorporate it outside the repository.
+  // Historical rows and source-message digests remain internal.
   const { otpCode: _code, payloadDigest: _payload, auditChecksum: _audit, ...metadata } = record;
   return metadata;
 }

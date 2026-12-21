@@ -6,7 +6,6 @@ import { signProdAuthToken } from '../../auth/prod_auth_guard.ts';
 import {
   OtpInvoiceExtractionRepository,
   extractInvoiceDeterministically,
-  extractOtpDeterministically,
   verifyAuditSealHmacSha256,
 } from './r38_otp_invoice_extraction_adapter.ts';
 import {
@@ -49,15 +48,11 @@ async function authHeaders(
 }
 
 describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () => {
-  test('extracts OTP and invoice fields accurately while ignoring years and prices', async () => {
+  test('extracts only invoice fields and excludes credentials from output', async () => {
     const subject = 'Billing Invoice INV-2026-8841 and Security Verification';
     const bodyText =
       'Copyright 2026 Acme Corp. Your one-time verification code is 482910. ' +
       'Subtotal: $1,200.00. Total Due: $1,249.50 USD for Invoice #INV-2026-8841.';
-
-    const otp = extractOtpDeterministically(subject, bodyText);
-    assert.equal(otp.otpCode, '482910');
-    assert.ok(otp.otpConfidence >= 0.7);
 
     const inv = extractInvoiceDeterministically(subject, bodyText);
     assert.equal(inv.invoiceNumber, 'INV-2026-8841');
@@ -65,7 +60,9 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
     assert.equal(inv.invoiceTotalCents, 124950);
     assert.ok(inv.invoiceConfidence >= 0.9);
 
-    const { app } = createTestApp();
+    const db = createSqliteD1Database();
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f03-otp-invoice-extraction.sql', import.meta.url), 'utf8'));
+    const { app, repository } = createTestApp({ db });
     const headers = await authHeaders('tenant-alpha', ['editor'], 'ed-1', {
       'idempotency-key': 'idem-extract-001',
     });
@@ -97,6 +94,13 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
     assert.equal(records.length, 1);
     assert.ok(!('otpCode' in records[0]) && !('payloadDigest' in records[0]));
 
+    const internal = (await repository.listExtractions('tenant-alpha')).items[0];
+    assert.equal(internal.otpCode, null);
+    assert.equal(await db.prepare('SELECT otp_code FROM prod_r25_f03_extractions').first('otp_code'), null);
+    const rejected = await app.request(`${R25_F03_ROUTE_BASE}/extractions/${internal.id}`, {
+      method: 'PUT', headers, body: JSON.stringify({ expectedVersion: 1, otpCode: 'fixture' }),
+    });
+    assert.equal(rejected.status, 400);
     assert.equal(data.extraction.invoiceNumber, 'INV-2026-8841');
     assert.equal(data.extraction.invoiceTotalCents, 124950);
     assert.equal(data.extraction.currency, 'USD');
@@ -107,7 +111,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
   });
 
   test('verifies WebCrypto HMAC-SHA256 audit seal and SHA-256 payload digest', async () => {
-    const { app } = createTestApp();
+    const { app, repository } = createTestApp();
     const headers = await authHeaders('tenant-alpha', ['editor'], 'ed-1', {
       'idempotency-key': 'idem-seal-001',
     });
@@ -124,7 +128,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
 
     assert.equal(res.status, 201);
     const data = await res.json();
-    const rec = data.extraction;
+    const rec = (await repository.listExtractions('tenant-alpha')).items.find(row => row.id === data.extraction.id);
 
     assert.match(rec.auditChecksum, /^[0-9a-f]{64}$/);
     assert.match(rec.payloadDigest, /^[0-9a-f]{64}$/);
@@ -218,7 +222,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
   });
 
   test('supports optimistic update and admin delete', async () => {
-    const { app } = createTestApp();
+    const { app, repository } = createTestApp();
     const editorHeaders = await authHeaders('tenant-crud', ['editor'], 'ed-1', {
       'idempotency-key': 'idem-crud-1',
     });
@@ -254,7 +258,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Positive Suite)', () =
     assert.equal(updated.extraction.invoiceTotalCents, 9500);
     assert.equal(updated.extraction.lamportClock, 2);
     assert.equal(
-      await verifyAuditSealHmacSha256(updated.extraction, TEST_AUDIT_SECRET),
+      await verifyAuditSealHmacSha256((await repository.listExtractions('tenant-crud')).items[0], TEST_AUDIT_SECRET),
       true,
     );
 
@@ -403,7 +407,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Negative & Security Su
       {
         method: 'PUT',
         headers: await authHeaders('tenant-lock', ['editor'], 'ed-1'),
-        body: JSON.stringify({ expectedVersion: 1, otpCode: '778899' }),
+        body: JSON.stringify({ expectedVersion: 1, invoiceNumber: 'INV-TEST' }),
       },
     );
     assert.equal(okUpdate.status, 200);
@@ -414,7 +418,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Negative & Security Su
       {
         method: 'PUT',
         headers: await authHeaders('tenant-lock', ['editor'], 'ed-1'),
-        body: JSON.stringify({ expectedVersion: 1, otpCode: '000000' }),
+        body: JSON.stringify({ expectedVersion: 1, invoiceNumber: 'INV-TEST' }),
       },
     );
     assert.equal(staleUpdate.status, 409);
@@ -526,7 +530,7 @@ describe('R25-F03: R38 Structured OTP/Invoice Extraction (Negative & Security Su
       {
         method: 'PUT',
         headers: await authHeaders(tenantId, ['editor'], 'ed-1'),
-        body: JSON.stringify({ expectedVersion: 1, otpCode: '111111' }),
+        body: JSON.stringify({ expectedVersion: 1, invoiceNumber: 'INV-TEST' }),
       },
     );
     assert.equal(resurrectPut.status, 404);
@@ -582,8 +586,7 @@ test('fails closed without an explicitly configured extraction audit key', async
   assert.equal(response.status, 201);
   const { extraction } = await response.json();
   assert.equal(extraction.invoiceNumber, 'INV-023');
-  assert.equal(await verifyAuditSealHmacSha256(extraction, TEST_AUDIT_SECRET), true);
-  await assert.rejects(verifyAuditSealHmacSha256(extraction), /AUDIT_SECRET_UNAVAILABLE/);
+  assert.equal('auditChecksum' in extraction, false);
 });
 
 test('only reports durable health when both extraction tables exist and rejects conflicting keys', async () => {

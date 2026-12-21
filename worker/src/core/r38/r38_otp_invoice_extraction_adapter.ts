@@ -1,6 +1,6 @@
 /**
  * Feature R25-F03: R38 Structured OTP/Invoice Extraction
- * Layer 1 & 2: Deterministic OTP/Invoice extraction, WebCrypto HMAC-SHA256 audit seals,
+ * Layer 1 & 2: Deterministic invoice extraction, WebCrypto HMAC-SHA256 audit seals,
  * SHA-256 payload digests, Lamport clock ordering, D1 persistence, and per-tenant degraded isolation.
  */
 import {
@@ -14,24 +14,11 @@ import type {
   UpdateExtractionRequest,
 } from './r38_otp_invoice_extraction_schema.ts';
 
-export interface ParsedOtpResult {
-  otpCode: string | null;
-  otpConfidence: number;
-}
-
 export interface ParsedInvoiceResult {
   invoiceNumber: string | null;
   invoiceTotalCents: number | null;
   currency: string | null;
   invoiceConfidence: number;
-}
-
-export interface StructuredExtractionOutcome {
-  otpCode: string | null;
-  invoiceNumber: string | null;
-  invoiceTotalCents: number | null;
-  currency: string | null;
-  confidence: number;
 }
 
 export interface RepositoryCreateResult {
@@ -133,24 +120,6 @@ function requireExtractionAuditSecret(value: unknown): string {
   return value;
 }
 
-const OTP_STRONG_KEYWORDS = [
-  'otp',
-  'one-time',
-  'one time',
-  'verification code',
-  'security code',
-  'passcode',
-  'login code',
-  'auth code',
-  '2fa',
-  'mfa',
-  'confirmation code',
-  'verify',
-  'pin',
-] as const;
-
-const OTP_WEAK_KEYWORDS = ['code', 'token', 'confirm', 'sign-in', 'signin'] as const;
-
 const CURRENCY_SYMBOL_MAP: Readonly<Record<string, string>> = {
   $: 'USD',
   '€': 'EUR',
@@ -204,21 +173,6 @@ async function importAuditHmacKey(secret: string): Promise<CryptoKey> {
     false,
     ['sign', 'verify'],
   );
-}
-
-export async function computePayloadDigestSha256(payload: {
-  tenantId: string;
-  mailboxId: string;
-  subject: string;
-  bodyText: string;
-}): Promise<string> {
-  const canonical = JSON.stringify({
-    tenantId: payload.tenantId,
-    mailboxId: payload.mailboxId,
-    subject: payload.subject,
-    bodyText: payload.bodyText,
-  });
-  return await sha256Hex(canonical);
 }
 
 function canonicalAuditPayload(record: {
@@ -309,137 +263,6 @@ export function advanceLamportClock(
       ? Math.max(0, Math.floor(incomingClock))
       : 0;
   return Math.max(safeCurrent, safeIncoming) + 1;
-}
-
-function isLikelyYearToken(token: string, before: string, after: string): boolean {
-  if (!/^(?:19|20)\d{2}$/.test(token)) {
-    return false;
-  }
-  const nearby = `${before.slice(-24)} ${after.slice(0, 24)}`.toLowerCase();
-  if (
-    /©|copyright|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|date|year|expires|issued|inv-/.test(
-      nearby,
-    )
-  ) {
-    return true;
-  }
-  if (/[-/]$/.test(before.trimEnd()) || /^[-/]/.test(after.trimStart())) {
-    return true;
-  }
-  // Treat standalone 4-digit year (1900-2099) as year unless directly prefixed by explicit OTP label
-  const explicitOtpPrefix = /(?:otp|passcode|pin|code)\s*(?:is|:|#)?\s*$/i;
-  return !explicitOtpPrefix.test(before);
-}
-
-function isLikelyPriceToken(before: string, after: string): boolean {
-  const prevChar = before.slice(-1);
-  const nextChar = after.slice(0, 1);
-  if (prevChar === '$' || prevChar === '€' || prevChar === '£' || prevChar === '₹' || prevChar === '¥') {
-    return true;
-  }
-  if (nextChar === '.' && /^\.\d{2}\b/.test(after)) {
-    return true;
-  }
-  if (prevChar === '.' || prevChar === ',' || nextChar === ',') {
-    return true;
-  }
-  if (/(?:USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|SGD)\s*$/i.test(before)) {
-    return true;
-  }
-  if (/^\s*(?:USD|EUR|GBP|INR|CAD|AUD|JPY|CHF|SGD)\b/i.test(after)) {
-    return true;
-  }
-  return false;
-}
-
-function isPartOfInvoiceIdentifier(before: string, after: string): boolean {
-  if (/(?:inv|invoice|order|ref)[-#\s]*$/i.test(before)) {
-    return true;
-  }
-  if (before.endsWith('-') || after.startsWith('-')) {
-    return true;
-  }
-  return false;
-}
-
-export function extractOtpDeterministically(
-  subject: string,
-  bodyText: string,
-): ParsedOtpResult {
-  const combined = `${subject}\n${bodyText}`;
-  const candidateRe = /\b([A-Z0-9]{4,8})\b/g;
-
-  let bestCode: string | null = null;
-  let bestScore = 0;
-
-  let match = candidateRe.exec(combined);
-  while (match !== null) {
-    const token = match[1];
-    const startIdx = match.index;
-    const endIdx = startIdx + token.length;
-    const before = combined.slice(Math.max(0, startIdx - 56), startIdx);
-    const after = combined.slice(endIdx, Math.min(combined.length, endIdx + 40));
-
-    const hasDigit = /\d/.test(token);
-    const isAllDigits = /^\d{4,8}$/.test(token);
-    const isMixedAlnum =
-      !isAllDigits &&
-      /^[A-Z0-9]{6,8}$/.test(token) &&
-      /[A-Z]/.test(token) &&
-      /\d/.test(token);
-
-    if (
-      hasDigit &&
-      (isAllDigits || isMixedAlnum) &&
-      !isLikelyYearToken(token, before, after) &&
-      !isLikelyPriceToken(before, after) &&
-      !isPartOfInvoiceIdentifier(before, after)
-    ) {
-      const windowLower = `${before} ${after}`.toLowerCase();
-      let score = 0;
-
-      for (const kw of OTP_STRONG_KEYWORDS) {
-        if (windowLower.includes(kw)) {
-          score += 45;
-          break;
-        }
-      }
-      if (score === 0) {
-        for (const kw of OTP_WEAK_KEYWORDS) {
-          if (windowLower.includes(kw)) {
-            score += 25;
-            break;
-          }
-        }
-      }
-
-      if (/(?:otp|passcode|code|pin)\s*(?:is|:|#)?\s*$/i.test(before)) {
-        score += 30;
-      }
-      if (isAllDigits && token.length === 6) {
-        score += 15;
-      } else if (isAllDigits && (token.length === 4 || token.length === 8)) {
-        score += 10;
-      } else if (isMixedAlnum && score >= 45) {
-        score += 10;
-      }
-
-      // Require contextual evidence so random numbers in non-OTP emails are not misclassified
-      if (score >= 40 && score > bestScore) {
-        bestScore = score;
-        bestCode = token;
-      }
-    }
-
-    match = candidateRe.exec(combined);
-  }
-
-  if (!bestCode) {
-    return { otpCode: null, otpConfidence: 0 };
-  }
-
-  const normalizedConfidence = Math.min(0.99, Math.round((bestScore / 100) * 1000) / 1000);
-  return { otpCode: bestCode, otpConfidence: normalizedConfidence };
 }
 
 function parseAmountToCents(rawAmount: string): number | null {
@@ -547,36 +370,6 @@ export function extractInvoiceDeterministically(
     invoiceTotalCents: bestCents,
     currency: bestCurrency,
     invoiceConfidence,
-  };
-}
-
-export function extractStructuredOtpAndInvoice(
-  subject: string,
-  bodyText: string,
-): StructuredExtractionOutcome {
-  const otp = extractOtpDeterministically(subject, bodyText);
-  const invoice = extractInvoiceDeterministically(subject, bodyText);
-
-  const scores: number[] = [];
-  if (otp.otpConfidence > 0) {
-    scores.push(otp.otpConfidence);
-  }
-  if (invoice.invoiceConfidence > 0) {
-    scores.push(invoice.invoiceConfidence);
-  }
-
-  const confidence =
-    scores.length === 0
-      ? 0
-      : Math.round((scores.reduce((acc, s) => acc + s, 0) / scores.length) * 10000) /
-        10000;
-
-  return {
-    otpCode: otp.otpCode,
-    invoiceNumber: invoice.invoiceNumber,
-    invoiceTotalCents: invoice.invoiceTotalCents,
-    currency: invoice.currency,
-    confidence,
   };
 }
 
@@ -854,7 +647,7 @@ export class OtpInvoiceExtractionRepository {
     }
 
     // 3. Deterministic extraction + monotonic Lamport clock + WebCrypto digests/seals
-    const extracted = extractStructuredOtpAndInvoice(
+    const extracted = extractInvoiceDeterministically(
       request.subject,
       request.bodyText,
     );
@@ -864,24 +657,26 @@ export class OtpInvoiceExtractionRepository {
 
     const now = this.nowIso();
     const id = `ext_${crypto.randomUUID().replace(/-/g, '')}`;
-    const payloadDigest = await computePayloadDigestSha256({
+    // Fingerprint only the saved invoice fields, never the source message.
+    const payloadDigest = await sha256Hex(JSON.stringify({
       tenantId,
       mailboxId: request.mailboxId,
-      subject: request.subject,
-      bodyText: request.bodyText,
-    });
+      invoiceNumber: extracted.invoiceNumber,
+      invoiceTotalCents: extracted.invoiceTotalCents,
+      currency: extracted.currency,
+    }));
 
     const unsignedRecord = {
       id,
       tenantId,
       idempotencyKey: request.idempotencyKey,
       mailboxId: request.mailboxId,
-      otpCode: extracted.otpCode,
+      otpCode: null,
       invoiceNumber: extracted.invoiceNumber,
       invoiceTotalCents: extracted.invoiceTotalCents,
       currency: extracted.currency,
       lamportClock: nextClock,
-      confidence: extracted.confidence,
+      confidence: extracted.invoiceConfidence,
       version: 1,
     };
 
@@ -1037,7 +832,7 @@ export class OtpInvoiceExtractionRepository {
       tenantId: existing.tenantId,
       idempotencyKey: existing.idempotencyKey,
       mailboxId: existing.mailboxId,
-      otpCode: patch.otpCode !== undefined ? patch.otpCode : existing.otpCode,
+      otpCode: null,
       invoiceNumber:
         patch.invoiceNumber !== undefined
           ? patch.invoiceNumber

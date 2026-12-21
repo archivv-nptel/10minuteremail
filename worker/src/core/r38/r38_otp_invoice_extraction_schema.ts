@@ -46,7 +46,6 @@ export interface CreateExtractionRequest {
 
 export interface UpdateExtractionRequest {
   expectedVersion: number;
-  otpCode?: string | null;
   invoiceNumber?: string | null;
   invoiceTotalCents?: number | null;
   currency?: string | null;
@@ -98,6 +97,7 @@ export function validateCreateExtractionRequest(
   }
 
   const details: string[] = [];
+  if (Object.hasOwn(input, 'otpCode')) details.push('otpCode: unsupported');
 
   const rawMailboxId =
     typeof input.mailboxId === 'string' ? input.mailboxId.trim() : '';
@@ -193,6 +193,7 @@ export function validateUpdateExtractionRequest(
   }
 
   const details: string[] = [];
+  if (Object.hasOwn(input, 'otpCode')) details.push('otpCode: unsupported');
 
   if (
     typeof input.expectedVersion !== 'number' ||
@@ -200,22 +201,6 @@ export function validateUpdateExtractionRequest(
     input.expectedVersion < 1
   ) {
     details.push('expectedVersion: required integer >= 1');
-  }
-
-  let otpCode: string | null | undefined;
-  if (input.otpCode !== undefined) {
-    if (input.otpCode === null) {
-      otpCode = null;
-    } else if (typeof input.otpCode === 'string') {
-      const trimmed = input.otpCode.trim();
-      if (!OTP_VALUE_RE.test(trimmed)) {
-        details.push('otpCode: must be 4-16 alphanumeric characters or null');
-      } else {
-        otpCode = trimmed;
-      }
-    } else {
-      details.push('otpCode: must be a string or null');
-    }
   }
 
   let invoiceNumber: string | null | undefined;
@@ -294,7 +279,6 @@ export function validateUpdateExtractionRequest(
     ok: true,
     value: {
       expectedVersion: input.expectedVersion as number,
-      otpCode,
       invoiceNumber,
       invoiceTotalCents,
       currency,
