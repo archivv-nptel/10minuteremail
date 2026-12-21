@@ -84,6 +84,20 @@ test('bundled Worker gates router registration, auth and durable reads', async (
   assert.deepEqual(rejects, ['Unknown address']);
   assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 1);
 
+  emailEnv.ENABLE_R25_F01_DISPATCH_DAG = 'true';
+  const updateGraph = (dagRules) => db.prepare(
+    'UPDATE prod_r25_f01_domain_routes SET dag_rules_json = ? WHERE id = ?',
+  ).bind(JSON.stringify(dagRules), 'in').run();
+  // The earlier fixture has no executable graph. Strict mode rejects it before storing.
+  await assert.rejects(deliver('box@owned.test'), /Invalid route dispatch graph/);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 1);
+  await updateGraph({
+    nodes: [{ id: 'start', type: 'ingress' }, { id: 'end', type: 'pool_dispatch' }],
+    edges: [{ from: 'start', to: 'end', condition: 'inbound' }],
+  });
+  await deliver('box@owned.test');
+  assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 2);
+
   const streamPath = `${R25_F01_ROUTE_BASE}/stream`;
   assert.equal((await send(streamPath, env)).status, 401);
   assert.equal((await send(streamPath + '?tenantId=foreign', env, token)).status, 403);
