@@ -7,6 +7,8 @@ import { api as commonApi } from './commom_api';
 import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
 import { api as userApi } from './user_api';
+import { R25_F08_ROUTE_BASE } from './core/jmap_imap/jmap_imap_edge_bridge_protocol_schema';
+import { serveBridgeSessionApi } from './core/jmap_imap/jmap_imap_edge_bridge_protocol_http';
 import { api as adminApi } from './admin_api';
 import { api as apiSendMail } from './mails_api/send_mail_api'
 import { api as telegramApi } from './telegram_api'
@@ -135,6 +137,9 @@ const checkUserPayload = async (
 		console.error(e);
 	}
 }
+
+app.all(R25_F08_ROUTE_BASE, serveBridgeSessionApi);
+app.all(`${R25_F08_ROUTE_BASE}/*`, serveBridgeSessionApi);
 
 const checkoutUserRolePayload = async (
 	c: Context<HonoCustomType>,
