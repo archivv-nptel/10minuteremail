@@ -22,6 +22,17 @@ function createDb() {
   sqlite.exec(readFileSync(SCHEMA_SQL_PATH, 'utf8'));
   return {
     sqlite,
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const result = statements.map((stmt) => stmt.runSync());
+        sqlite.exec('COMMIT');
+        return result;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       let params = [];
       const stmt = {
@@ -40,7 +51,7 @@ function createDb() {
             meta: { changes: 0 },
           };
         },
-        async run() {
+        runSync() {
           const info = sqlite.prepare(sql).run(...params);
           return {
             results: [],
@@ -48,6 +59,7 @@ function createDb() {
             meta: { changes: Number(info.changes ?? 0) },
           };
         },
+        async run() { return stmt.runSync(); },
       };
       return stmt;
     },
@@ -153,6 +165,8 @@ describe('R25-F21 Edge Caching, Streaming & Latency Optimization', () => {
     assert.equal(missed.reductionPct, 39.5);
     assert.equal(missed.meetsSla40Pct, false);
 
+    assert.deepEqual(computeLatencyReduction(1000, 600.01), { reductionPct: 40, meetsSla40Pct: false });
+    assert.equal(computeLatencyReduction(100, -1).meetsSla40Pct, false);
     const invalid = computeLatencyReduction(0, 50);
     assert.equal(invalid.reductionPct, 0);
     assert.equal(invalid.meetsSla40Pct, false);
@@ -241,8 +255,40 @@ describe('R25-F21 Edge Caching, Streaming & Latency Optimization', () => {
     assert.equal(await repo.getById('tenant-a', c1.record.id), null);
     assert.equal((await repo.list('tenant-a', 10)).length, 0);
 
-    // Ledger remains immutable after soft delete (create, create_replay, update, delete)
-    assert.equal(await repo.countUsageEvents('tenant-a'), 4);
+    // Ledger remains immutable after soft delete (create, update, delete; retry is not billed)
+    assert.equal(await repo.countUsageEvents('tenant-a'), 3);
     assert.equal(await repo.countUsageEvents('tenant-b'), 0);
   });
+});
+
+
+const benchmark = {
+  routePattern: '/synthetic', cacheStrategy: 'adaptive_lru', ttlSeconds: 60,
+  singleflightEnabled: true, baselineP95Ms: 100, optimizedP95Ms: 50,
+};
+
+it('charges once across concurrent exact retries and refuses conflicting or deleted replays', async () => {
+  const db = createDb();
+  const a = new PerfBenchmarkRepository(db, 'test-key');
+  const b = new PerfBenchmarkRepository(db, 'test-key');
+  const out = await Promise.all([a, b, a, b].map((repo) => repo.create('tenant', benchmark, 'retry')));
+  assert.equal(out.filter((result) => !result.replayed).length, 1);
+  assert.equal(new Set(out.map((result) => result.record.id)).size, 1);
+  assert.equal(await a.countUsageEvents('tenant'), 1);
+  await assert.rejects(() => a.create('tenant', { ...benchmark, ttlSeconds: 61 }, 'retry'), PerfBenchmarkConflictError);
+  await a.softDelete('tenant', out[0].record.id);
+  await assert.rejects(() => b.create('tenant', benchmark, 'retry'), PerfBenchmarkConflictError);
+  assert.equal(await a.countUsageEvents('tenant'), 2);
+});
+
+it('rolls back create, update, and delete if recording usage fails', async () => {
+  const db = createDb();
+  const repo = new PerfBenchmarkRepository(db, 'test-key');
+  const { record } = await repo.create('tenant', benchmark, 'success');
+  db.sqlite.exec("CREATE TRIGGER reject_usage BEFORE INSERT ON f21_perf_usage_ledger BEGIN SELECT RAISE(ABORT, 'synthetic ledger failure'); END");
+  await assert.rejects(() => repo.create('tenant', benchmark, 'rollback'), /synthetic ledger failure/);
+  await assert.rejects(() => repo.update('tenant', record.id, { expectedVersion: 1, ttlSeconds: 61 }), /synthetic ledger failure/);
+  await assert.rejects(() => repo.softDelete('tenant', record.id), /synthetic ledger failure/);
+  assert.deepEqual(await repo.list('tenant'), [record]);
+  assert.equal(await repo.countUsageEvents('tenant'), 1);
 });

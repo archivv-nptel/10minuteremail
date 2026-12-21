@@ -57,15 +57,15 @@ export function computeLatencyReduction(
   baselineP95Ms: number,
   optimizedP95Ms: number,
 ): { reductionPct: number; meetsSla40Pct: boolean } {
-  if (!Number.isFinite(baselineP95Ms) || baselineP95Ms <= 0 || !Number.isFinite(optimizedP95Ms)) {
+  if (!Number.isFinite(baselineP95Ms) || baselineP95Ms <= 0 || !Number.isFinite(optimizedP95Ms) || optimizedP95Ms < 0) {
     return { reductionPct: 0, meetsSla40Pct: false };
   }
-  const safeOptimized = Math.max(0, optimizedP95Ms);
-  const rawPct = ((baselineP95Ms - safeOptimized) / baselineP95Ms) * 100;
+  const rawPct = ((baselineP95Ms - optimizedP95Ms) / baselineP95Ms) * 100;
+  if (!Number.isFinite(rawPct * 100)) return { reductionPct: 0, meetsSla40Pct: false };
   const reductionPct = Math.round(rawPct * 100) / 100;
   return {
     reductionPct,
-    meetsSla40Pct: reductionPct >= 40,
+    meetsSla40Pct: optimizedP95Ms <= baselineP95Ms * 0.6,
   };
 }
 

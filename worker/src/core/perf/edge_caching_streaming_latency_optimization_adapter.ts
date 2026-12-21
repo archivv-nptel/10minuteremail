@@ -137,19 +137,19 @@ export class PerfBenchmarkRepository {
     this.signingSecret = signingSecret;
   }
 
-  private async appendLedger(
+  private ledgerForChange(
     tenantId: string,
-    benchmarkId: string | null,
+    benchmarkId: string,
     action: string,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
-    await this.db
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
-        'INSERT INTO f21_perf_usage_ledger (id, tenant_id, benchmark_id, action, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO f21_perf_usage_ledger (id, tenant_id, benchmark_id, action, latency_ms, created_at)
+         SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
       )
-      .bind(crypto.randomUUID(), tenantId, benchmarkId, action, latencyMs, createdAt)
-      .run();
+      .bind(crypto.randomUUID(), tenantId, benchmarkId, action, latencyMs, createdAt);
   }
 
   async create(
@@ -159,20 +159,6 @@ export class PerfBenchmarkRepository {
   ): Promise<{ record: PerfBenchmarkRecord; replayed: boolean; latencyMs: number }> {
     const startedAt = Date.now();
     const normKey = idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
-
-    if (normKey !== null) {
-      const existing = await this.db
-        .prepare(
-          `SELECT ${SELECT_COLS} FROM f21_perf_benchmark_runs WHERE tenant_id = ? AND idempotency_key = ? AND deleted_at IS NULL LIMIT 1`,
-        )
-        .bind(tenantId, normKey)
-        .first<PerfBenchmarkRow>();
-      if (existing) {
-        const latencyMs = Math.max(0, Date.now() - startedAt);
-        await this.appendLedger(tenantId, existing.id, 'create_replay', latencyMs, new Date().toISOString());
-        return { record: mapRow(existing), replayed: true, latencyMs };
-      }
-    }
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
@@ -206,9 +192,10 @@ export class PerfBenchmarkRepository {
       hmacSha256Hex(this.signingSecret, `${tenantId}:${id}:1:${canonical}`),
     ]);
 
-    await this.db
+    const insert = this.db
       .prepare(
-        `INSERT INTO f21_perf_benchmark_runs (${SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO f21_perf_benchmark_runs (${SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
       )
       .bind(
         id,
@@ -229,11 +216,29 @@ export class PerfBenchmarkRepository {
         1,
         nowIso,
         nowIso,
-      )
-      .run();
-
+      );
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'create', latencyMs, nowIso);
+    const [result] = await this.db.batch([insert, this.ledgerForChange(tenantId, id, 'create', latencyMs, nowIso)]);
+    if (result.meta.changes === 0) {
+      const existing = await this.db
+        .prepare(
+          `SELECT ${SELECT_COLS} FROM f21_perf_benchmark_runs WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1`,
+        )
+        .bind(tenantId, normKey)
+        .first<PerfBenchmarkRow>();
+      if (
+        !existing || existing.deleted_at !== null || existing.version !== 1 ||
+        existing.route_pattern !== input.routePattern ||
+        existing.cache_strategy !== input.cacheStrategy ||
+        existing.ttl_seconds !== input.ttlSeconds ||
+        existing.singleflight_enabled !== (input.singleflightEnabled ? 1 : 0) ||
+        existing.baseline_p95_ms !== input.baselineP95Ms ||
+        existing.optimized_p95_ms !== input.optimizedP95Ms
+      ) {
+        throw new PerfBenchmarkConflictError('Idempotency key already used for a different or superseded run.');
+      }
+      return { record: mapRow(existing), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
+    }
 
     return {
       record: {
@@ -337,7 +342,7 @@ export class PerfBenchmarkRepository {
       hmacSha256Hex(this.signingSecret, `${tenantId}:${id}:${nextVersion}:${canonical}`),
     ]);
 
-    const res = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f21_perf_benchmark_runs
          SET cache_strategy = ?, ttl_seconds = ?, singleflight_enabled = ?,
@@ -362,15 +367,13 @@ export class PerfBenchmarkRepository {
         tenantId,
         id,
         input.expectedVersion,
-      )
-      .run();
+      );
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const [res] = await this.db.batch([update, this.ledgerForChange(tenantId, id, 'update', latencyMs, nowIso)]);
 
     if (res.meta.changes === 0) {
       throw new PerfBenchmarkConflictError(`Concurrent modification detected for '${id}'.`);
     }
-
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'update', latencyMs, nowIso);
 
     return {
       ...existing,
@@ -392,17 +395,16 @@ export class PerfBenchmarkRepository {
   async softDelete(tenantId: string, id: string): Promise<void> {
     const startedAt = Date.now();
     const nowIso = new Date().toISOString();
-    const res = await this.db
+    const archive = this.db
       .prepare(
         'UPDATE f21_perf_benchmark_runs SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
       )
-      .bind(nowIso, nowIso, tenantId, id)
-      .run();
+      .bind(nowIso, nowIso, tenantId, id);
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const [res] = await this.db.batch([archive, this.ledgerForChange(tenantId, id, 'delete', latencyMs, nowIso)]);
     if (res.meta.changes === 0) {
       throw new PerfBenchmarkNotFoundError(`Perf benchmark run '${id}' not found.`);
     }
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendLedger(tenantId, id, 'delete', latencyMs, nowIso);
   }
 
   async countUsageEvents(tenantId: string): Promise<number> {
