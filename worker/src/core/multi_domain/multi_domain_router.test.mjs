@@ -193,6 +193,32 @@ function createFaultInjectableD1(failingTenants = new Set()) {
 }
 
 describe('R25-F01 Multi-Domain Inbound/Outbound Router — Positive Flows', () => {
+  it('replays the durable winner when two writers share a route idempotency key', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f01-multi-domain-router.sql', import.meta.url), 'utf8'));
+    const makeRepo = () => new MultiDomainRouterRepository({ db, checkpointSigningKey: TEST_CHECKPOINT_SECRET });
+    const tenant = 'tenant-race';
+    const input = { domain: 'example.test', direction: 'inbound', targetPool: 'pool-a',
+      idempotencyKey: 'race-key', status: 'active', dagRules: VALID_DAG };
+    const batch = db.batch.bind(db);
+    let winner;
+    db.batch = async (statements) => {
+      db.batch = batch;
+      winner = await makeRepo().createRoute(tenant, input);
+      return batch(statements);
+    };
+    const replay = await makeRepo().createRoute(tenant, input);
+    assert.equal(winner.idempotentReplay, false);
+    assert.equal(replay.idempotentReplay, true);
+    assert.equal(replay.storageMode, 'd1');
+    assert.equal(replay.route.id, winner.route.id);
+    assert.equal(replay.usage.totalDispatches, 1);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f01_route_rules').first('count'), 2);
+    const other = await makeRepo().createRoute('tenant-other', input);
+    assert.equal(other.idempotentReplay, false);
+    assert.notEqual(other.route.id, winner.route.id);
+  });
+
   it('rolls back durable route creation when a child rule write fails', async () => {
     const db = withSqliteBatch(createSqliteD1Database());
     db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f01-multi-domain-router.sql', import.meta.url), 'utf8'));

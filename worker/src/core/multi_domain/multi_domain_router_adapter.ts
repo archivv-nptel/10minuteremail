@@ -452,7 +452,7 @@ export class MultiDomainRouterRepository {
 
     const db = this.db;
     if (db && !this.degradedTenants.has(tenantId)) {
-      try {
+      const readReplay = async (): Promise<CreateRouteOutcome | null> => {
         const existingRow = await db
           .prepare(
             'SELECT id, tenant_id, idempotency_key, domain, direction, target_pool, dag_rules_json, status, version, audit_checksum, created_at, updated_at FROM prod_r25_f01_domain_routes WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1',
@@ -460,29 +460,32 @@ export class MultiDomainRouterRepository {
           .bind(tenantId, input.idempotencyKey)
           .first<D1DomainRouteRow>();
 
-        if (existingRow) {
-          const existingRoute = await this.hydrateRecordFromD1(existingRow);
-          const usageRow = await db
-            .prepare(
-              'SELECT tenant_id, total_dispatches, updated_at FROM prod_r25_f01_route_usage WHERE tenant_id = ?',
-            )
-            .bind(tenantId)
-            .first<D1UsageRow>();
-          const usage: UsageMetrics = usageRow
-            ? {
-                tenantId: usageRow.tenant_id,
-                totalDispatches: Number(usageRow.total_dispatches),
-                updatedAt: usageRow.updated_at,
-              }
-            : { tenantId, totalDispatches: 0, updatedAt: nowIso };
-          return {
-            route: existingRoute,
-            idempotentReplay: true,
-            usage,
-            storageMode: 'd1',
-            serverLatencyMs: measureLatencyMs(startMs),
-          };
-        }
+        if (!existingRow) return null;
+        const existingRoute = await this.hydrateRecordFromD1(existingRow);
+        const usageRow = await db
+          .prepare(
+            'SELECT tenant_id, total_dispatches, updated_at FROM prod_r25_f01_route_usage WHERE tenant_id = ?',
+          )
+          .bind(tenantId)
+          .first<D1UsageRow>();
+        const usage: UsageMetrics = usageRow
+          ? {
+              tenantId: usageRow.tenant_id,
+              totalDispatches: Number(usageRow.total_dispatches),
+              updatedAt: usageRow.updated_at,
+            }
+          : { tenantId, totalDispatches: 0, updatedAt: nowIso };
+        return {
+          route: existingRoute,
+          idempotentReplay: true,
+          usage,
+          storageMode: 'd1',
+          serverLatencyMs: measureLatencyMs(startMs),
+        };
+      };
+      try {
+        const replay = await readReplay();
+        if (replay) return replay;
 
         const routeId = `rt_${crypto.randomUUID()}`;
         const checkpointPayload = buildRouteCheckpointPayload({
@@ -550,7 +553,15 @@ export class MultiDomainRouterRepository {
           )
           .bind(tenantId, nowIso);
 
-        await db.batch([createStatement, ...ruleStatements, usageStatement]);
+        try {
+          await db.batch([createStatement, ...ruleStatements, usageStatement]);
+        } catch (error) {
+          // A competing request can commit after our first read. Its unique
+          // key rolls back this entire batch, so return the persisted winner.
+          const winner = await readReplay();
+          if (winner) return winner;
+          throw error;
+        }
 
         const usageRow = await db
           .prepare(
