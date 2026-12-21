@@ -27,14 +27,17 @@ const emit = defineEmits<{
   <section
     class="prod-panel"
     role="region"
-    aria-label="R08 Zero-Knowledge E2EE Mailbox Vault"
+    aria-label="R08 Encrypted Mailbox Vault"
     :aria-busy="props.state === 'loading'"
   >
     <header class="prod-panel__header">
-      <h2>Zero-Knowledge E2EE Mailbox Vault (R25-F04)</h2>
+      <h2>Encrypted Mailbox Vault (R25-F04)</h2>
       <span data-testid="sealed-count">Total Sealed: {{ props.totalSealedItems }}</span>
       <button type="button" @click="emit('refresh')">Refresh</button>
     </header>
+    <p data-testid="encryption-mode">
+      Encrypted at rest. The server manages the keys and can decrypt entries.
+    </p>
 
     <div v-if="props.state === 'loading'" role="status" data-testid="state-loading">
       Loading encrypted vault entries...
@@ -58,7 +61,7 @@ const emit = defineEmits<{
         v-if="props.state === 'empty' || props.entries.length === 0"
         data-testid="state-empty"
       >
-        No sealed E2EE vault entries yet.
+        No sealed vault entries yet.
       </div>
 
       <table v-else aria-label="Encrypted vault entries" data-testid="vault-table">

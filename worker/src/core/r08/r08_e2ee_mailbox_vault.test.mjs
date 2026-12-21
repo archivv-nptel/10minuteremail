@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
 import {
   PROD_AUTH_ERROR_CODES,
   signProdAuthToken,
@@ -10,7 +12,7 @@ import { createE2eeMailboxVaultApp } from './r08_e2ee_mailbox_vault_service.ts';
 
 const AUTH_SECRET = 'r25-f04-test-auth-signing-secret-key-2026';
 
-describe('R25-F04 R08 Zero-Knowledge E2EE Mailbox Vault (4-Layer Production Suite)', () => {
+describe('R25-F04 server-managed mailbox vault', () => {
   it('seals with AES-256-GCM + HKDF, never exposes plaintext/keys, rotates with optimistic lock, and preserves immutable usage on delete', async () => {
     const repo = new E2eeMailboxVaultRepository({
       masterKeyMaterial: 'test-master-material-32-bytes-minimum',
@@ -29,7 +31,7 @@ describe('R25-F04 R08 Zero-Knowledge E2EE Mailbox Vault (4-Layer Production Suit
       AUTH_SECRET,
     );
 
-    const secretBody = 'Top secret zero-knowledge mailbox payload #9981';
+    const secretBody = 'Synthetic mailbox payload fixture #9981';
     const sealRes = await app.request(`${R25_F04_ROUTE_BASE}/seal`, {
       method: 'POST',
       headers: {
@@ -107,7 +109,13 @@ describe('R25-F04 R08 Zero-Knowledge E2EE Mailbox Vault (4-Layer Production Suit
   });
 
   it('enforces 401/403 fail-closed auth and per-tenant degraded isolation', async () => {
-    const repo = new E2eeMailboxVaultRepository();
+    const db = createSqliteD1Database();
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
+    const repo = new E2eeMailboxVaultRepository({
+      db,
+      masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+      sealSecret: 'independent-test-seal-secret-32-bytes-min',
+    });
     const app = createE2eeMailboxVaultApp({
       repository: repo,
       authConfig: { signingSecret: AUTH_SECRET },
@@ -171,5 +179,67 @@ describe('R25-F04 R08 Zero-Knowledge E2EE Mailbox Vault (4-Layer Production Suit
     ).json();
     assert.equal(healthA.status, 'degraded');
     assert.equal(healthB.status, 'healthy');
+    assert.equal(healthB.encryptionMode, 'server_managed_at_rest');
+    const response = await app.request(`${R25_F04_ROUTE_BASE}/entries`, {
+      headers: { authorization: `Bearer ${viewerB}` },
+    });
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await response.json()).entries, []);
   });
+});
+
+it('refuses an unconfigured vault and never reports a missing database as healthy', async () => {
+  const authConfig = { signingSecret: AUTH_SECRET };
+  const viewerToken = await signProdAuthToken(
+    { actorId: 'v1', tenantId: 'tenant-fixture', roles: ['viewer'] }, AUTH_SECRET,
+  );
+  const request = { headers: { authorization: `Bearer ${viewerToken}` } };
+  const path = `${R25_F04_ROUTE_BASE}/health`;
+  const absent = createE2eeMailboxVaultApp({ authConfig });
+  assert.equal((await absent.request(path)).status, 401);
+  const response = await absent.request(path, request);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal((await response.json()).error.code, 'VAULT_UNAVAILABLE');
+
+  const memory = createE2eeMailboxVaultApp({ authConfig, repository: new E2eeMailboxVaultRepository() });
+  const health = await (await memory.request(path, request)).json();
+  assert.equal(health.status, 'degraded');
+  assert.equal(health.storageMode, 'local_fallback');
+  const db = createSqliteD1Database(); // intentionally unmigrated
+  const broken = createE2eeMailboxVaultApp({ authConfig, repository: new E2eeMailboxVaultRepository({
+    db,
+    masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+    sealSecret: 'independent-test-seal-secret-32-bytes-min',
+  }) });
+  assert.equal((await (await broken.request(path, request)).json()).storageMode, 'local_fallback');
+});
+
+it('awaits persisted listing from a fresh repository and keeps it tenant-scoped', async () => {
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
+  const options = {
+    db,
+    masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+    sealSecret: 'independent-test-seal-secret-32-bytes-min',
+  };
+  const origin = new E2eeMailboxVaultRepository(options);
+  const { entry } = await origin.sealEntry('tenant-a', {
+    idempotencyKey: 'persisted-test', mailboxId: 'fixture', keyId: 'key-1',
+    plaintext: 'synthetic listing test',
+  });
+  const app = createE2eeMailboxVaultApp({
+    repository: new E2eeMailboxVaultRepository(options),
+    authConfig: { signingSecret: AUTH_SECRET },
+  });
+  for (const tenantId of ['tenant-a', 'tenant-b']) {
+    const token = await signProdAuthToken({ actorId: 'viewer', tenantId, roles: ['viewer'] }, AUTH_SECRET);
+    const response = await app.request(`${R25_F04_ROUTE_BASE}/entries`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.deepEqual(result.entries.map(row => row.id), tenantId === 'tenant-a' ? [entry.id] : []);
+    assert.doesNotMatch(JSON.stringify(result), /synthetic listing test/);
+  }
 });

@@ -25,6 +25,10 @@ describe('E2eeMailboxVaultPanel (R25-F04 Layer 4 UI)', () => {
 
     const empty = mountVault({ state: 'empty', entries: [], totalSealedItems: 0 });
     expect(empty.container.querySelector('[data-testid="state-empty"]')).not.toBeNull();
+    expect(empty.container.querySelector('[data-testid="encryption-mode"]')?.textContent).toContain(
+      'The server manages the keys and can decrypt entries.',
+    );
+    expect(empty.container.querySelector('h2')?.textContent).not.toMatch(/zero.knowledge|E2EE/i);
     empty.unmount();
 
     const err = mountVault({

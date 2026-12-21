@@ -2,11 +2,11 @@
  * Feature R25-F04: R08 Zero-Knowledge E2EE Mailbox Vault — Fail-Closed Hono API
  * Part of #1 (R25-F04)
  */
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { ProdAuthConfig } from '../../auth/prod_auth_guard.ts';
 import { requireAuthenticatedPrincipal } from '../../auth/prod_auth_guard.ts';
 import {
-  E2eeMailboxVaultRepository,
+  type E2eeMailboxVaultRepository,
   VaultDomainError,
 } from './r08_e2ee_mailbox_vault_adapter.ts';
 import {
@@ -22,9 +22,18 @@ export interface E2eeVaultAppOptions {
   authConfig?: ProdAuthConfig;
 }
 
+function unavailable(c: Context): Response {
+  return c.json({ ok: false, error: { code: 'VAULT_UNAVAILABLE', message: 'Vault is not configured.' } }, 503);
+}
+
 export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Hono {
   const app = new Hono();
-  const repo = options.repository ?? new E2eeMailboxVaultRepository();
+  const repo = options.repository;
+
+  app.use(`${R25_F04_ROUTE_BASE}/*`, async (c, next) => {
+    await next();
+    c.header('Cache-Control', 'no-store');
+  });
 
   app.get(`${R25_F04_ROUTE_BASE}/health`, async (c) => {
     const started = performance.now();
@@ -34,13 +43,15 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       config: options.authConfig,
     });
     if (!auth.ok) return auth.response;
+    if (!repo) return unavailable(c);
 
-    const degraded = repo.isTenantDegraded(auth.principal.tenantId);
+    const storageMode = await repo.checkStorageMode(auth.principal.tenantId);
     return c.json({
       ok: true,
       featureId: R25_F04_FEATURE_ID,
-      status: degraded ? 'degraded' : 'healthy',
-      storageMode: degraded ? 'local_fallback' : 'd1',
+      status: storageMode === 'd1' ? 'healthy' : 'degraded',
+      storageMode,
+      encryptionMode: 'server_managed_at_rest',
       serverLatencyMs: Number((performance.now() - started).toFixed(3)),
     });
   });
@@ -52,11 +63,13 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       config: options.authConfig,
     });
     if (!auth.ok) return auth.response;
+    if (!repo) return unavailable(c);
 
+    const entries = await repo.listEntries(auth.principal.tenantId);
     return c.json({
       ok: true,
       featureId: R25_F04_FEATURE_ID,
-      entries: repo.listEntries(auth.principal.tenantId),
+      entries,
       usage: repo.getUsage(auth.principal.tenantId),
       degraded: repo.isTenantDegraded(auth.principal.tenantId),
     });
@@ -86,6 +99,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       config: options.authConfig,
     });
     if (!auth.ok) return auth.response;
+    if (!repo) return unavailable(c);
 
     const validated = validateSealVaultInput(rawBody);
     if (!validated.ok) {
@@ -139,6 +153,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       config: options.authConfig,
     });
     if (!auth.ok) return auth.response;
+    if (!repo) return unavailable(c);
 
     const validated = validateRotateVaultInput(rawBody);
     if (!validated.ok) {
@@ -172,6 +187,7 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       config: options.authConfig,
     });
     if (!auth.ok) return auth.response;
+    if (!repo) return unavailable(c);
 
     const deleted = await repo.deleteEntryCascading(
       auth.principal.tenantId,

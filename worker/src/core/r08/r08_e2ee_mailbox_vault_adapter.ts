@@ -202,6 +202,18 @@ export class E2eeMailboxVaultRepository {
     return `${tenantId}::${id}`;
   }
 
+  async checkStorageMode(tenantId: string): Promise<'d1' | 'local_fallback'> {
+    if (!this.db || this.isTenantDegraded(tenantId)) return 'local_fallback';
+    try {
+      await this.db.prepare(
+        'SELECT id FROM prod_r25_f04_vault_entries WHERE tenant_id = ? LIMIT 1',
+      ).bind(tenantId).first();
+      return 'd1';
+    } catch {
+      return 'local_fallback';
+    }
+  }
+
   isTenantDegraded(tenantId: string): boolean {
     return this.degradedTenants.has(tenantId);
   }
