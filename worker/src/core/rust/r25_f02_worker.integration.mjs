@@ -113,8 +113,12 @@ test('bundled Worker gates MIME parsing and persists authenticated jobs', async 
     const { headerSummaryHandler } = await import('../../../../mail-parser-wasm/worker/header-summary.js');
     generated.initSync({ module: readFileSync(new URL('../../../../mail-parser-wasm/web/mail_parser_wasm_bg.wasm', import.meta.url)) });
     const response = await send(parse, wasmPost, { ...env, REQUIRE_R25_F02_MIME_WASM: 'true',
-      R25_F02_MIME_WASM: { fetch: headerSummaryHandler(generated.parse_message) } });
+      R25_F02_MIME_WASM: { fetch: headerSummaryHandler(generated.parse_message, generated.parse_mime_leaves) } });
     assert.equal(response.status, 201);
-    assert.equal((await response.json()).job.subject, 'Café');
+    const { job: parsed } = await response.json();
+    assert.equal(parsed.subject, 'Café');
+    assert.equal(parsed.parts[0].byteSize, 5);
+    assert.equal(await db.prepare('SELECT byte_size FROM prod_r25_f02_mime_parts WHERE job_id = ?')
+      .bind(parsed.id).first('byte_size'), 5);
   }
 });

@@ -254,7 +254,7 @@ export interface MimeParserRepoOptions {
   requireDurableStorage?: boolean;
   db?: D1Database;
   sealSecret?: string;
-  parseHeaders?: (rawMime: string) => Promise<{ subject: string; sender: string }>;
+  parseHeaders?: (rawMime: string) => Promise<{ subject: string; sender: string; parts: ParsedMimePart[] }>;
   nowFn?: () => Date;
 }
 
@@ -578,7 +578,14 @@ export class MimeSmimeParserRepository {
     let smime: SmimeVerificationSummary;
     let cacheHit = false;
 
-    if (cached) {
+    if (this.parseHeaders) {
+      ({ subject, sender, parts } = await this.parseHeaders(input.rawMime));
+      const { headers } = splitHeadersAndBody(input.rawMime);
+      smime = unverifiedSmime(
+        (headers.get('content-type') ?? '').toLowerCase().startsWith('multipart/signed') ||
+        parts.some((p) => p.contentType.includes('pkcs7-signature')),
+      );
+    } else if (cached) {
       const { headers } = splitHeadersAndBody(input.rawMime);
       subject = headers.get('subject') ?? '';
       sender = headers.get('from') ?? '';
@@ -599,10 +606,6 @@ export class MimeSmimeParserRepository {
         parts: parts.map((p) => ({ ...p })),
         smime: { ...smime },
       });
-    }
-
-    if (this.parseHeaders) {
-      ({ subject, sender } = await this.parseHeaders(input.rawMime));
     }
 
     const nowIso = this.nowFn().toISOString();

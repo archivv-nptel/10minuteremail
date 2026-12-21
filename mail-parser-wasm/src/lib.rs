@@ -112,6 +112,55 @@ impl MessageResult {
     }
 }
 
+#[wasm_bindgen]
+pub struct MimeLeaf {
+    content_type: String,
+    transfer_encoding: String,
+    filename: Option<String>,
+    content: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl MimeLeaf {
+    #[wasm_bindgen(getter)]
+    pub fn content_type(&self) -> String { self.content_type.clone() }
+
+    #[wasm_bindgen(getter)]
+    pub fn transfer_encoding(&self) -> String { self.transfer_encoding.clone() }
+
+    #[wasm_bindgen(getter)]
+    pub fn filename(&self) -> Option<String> { self.filename.clone() }
+
+    #[wasm_bindgen(getter)]
+    pub fn content(&self) -> Vec<u8> { self.content.clone() }
+}
+
+#[wasm_bindgen]
+pub fn parse_mime_leaves(raw_message: &str) -> Result<Vec<MimeLeaf>, JsValue> {
+    if raw_message.len() > 1_048_576 {
+        return Err(JsValue::from_str("MIME input is too large"));
+    }
+    let message = MessageParser::default().parse(raw_message)
+        .ok_or_else(|| JsValue::from_str("Invalid MIME input"))?;
+    if message.parts.len() > 256 {
+        return Err(JsValue::from_str("Too many MIME parts"));
+    }
+    Ok(message.parts.iter()
+        .filter(|part| !matches!(&part.body, PartType::Multipart(_)))
+        .map(|part| {
+            let content_type = part.content_type().map(|kind|
+                format!("{}/{}", kind.ctype(), kind.subtype().unwrap_or("octet-stream")))
+                .unwrap_or_else(|| "text/plain".to_owned());
+            MimeLeaf {
+                content_type,
+                transfer_encoding: part.content_transfer_encoding().unwrap_or("7bit").to_owned(),
+                filename: part.attachment_name().map(str::to_owned),
+                content: part.contents().to_vec(),
+            }
+        })
+        .collect())
+}
+
 fn original_body_format(message: &Message<'_>) -> Option<BodyFormat> {
     let mut attached = vec![false; message.parts.len()];
     // The parser indexes each multipart container before its children.
