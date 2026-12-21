@@ -12,6 +12,7 @@ import {
   ConflictError,
   MultiDomainRouterRepository,
   NotFoundError,
+  RouteStorageUnavailableError,
 } from './multi_domain_router_adapter.ts';
 import {
   R25_F01_CLOUDEVENT_TYPE,
@@ -33,6 +34,7 @@ interface WorkerBindings {
   PROD_AUTH_SIGNING_SECRET?: string;
   JWT_SECRET?: string;
   R25_F01_CHECKPOINT_SECRET?: string;
+  ENABLE_R25_F01_ROUTER?: string;
 }
 
 function resolveRepository(
@@ -59,6 +61,12 @@ export function createMultiDomainRouterApp(
   options: MultiDomainRouterServiceOptions = {},
 ): Hono {
   const app = new Hono();
+  app.onError((error, c) => {
+    if (!(error instanceof RouteStorageUnavailableError)) throw error;
+    return c.json({ ok: false, error: {
+      code: 'ROUTE_STORAGE_UNAVAILABLE', message: 'Route storage is unavailable.',
+    } }, 503);
+  });
   const defaultRepository =
     options.repository ??
     new MultiDomainRouterRepository({
@@ -406,3 +414,26 @@ export function createMultiDomainRouterApp(
 
 export const multiDomainRouterApi = createMultiDomainRouterApp();
 export default multiDomainRouterApi;
+
+/** Entry point for the Worker: this path never uses development credentials or memory storage. */
+export async function serveConfiguredMultiDomainRouter(c: Context): Promise<Response> {
+  const env = c.env as WorkerBindings;
+  if (env.ENABLE_R25_F01_ROUTER !== 'true') {
+    return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found.' } }, 404);
+  }
+  if (!env.DB || typeof env.PROD_AUTH_SIGNING_SECRET !== 'string' ||
+      env.PROD_AUTH_SIGNING_SECRET.trim().length < 32 ||
+      typeof env.R25_F01_CHECKPOINT_SECRET !== 'string' ||
+      env.R25_F01_CHECKPOINT_SECRET.trim().length < 32) {
+    return c.json({ ok: false, error: {
+      code: 'ROUTER_NOT_CONFIGURED', message: 'Router configuration is incomplete.',
+    } }, 503);
+  }
+  const repository = new MultiDomainRouterRepository({
+    db: env.DB, checkpointSigningKey: env.R25_F01_CHECKPOINT_SECRET, requireDurableStorage: true,
+  });
+  const router = createMultiDomainRouterApp({
+    repository, authConfig: { signingSecret: env.PROD_AUTH_SIGNING_SECRET },
+  });
+  return router.fetch(c.req.raw, c.env);
+}

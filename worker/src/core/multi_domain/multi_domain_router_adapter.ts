@@ -79,7 +79,10 @@ interface D1UsageRow {
   updated_at: string;
 }
 
+export class RouteStorageUnavailableError extends Error {}
+
 export interface MultiDomainRouterRepositoryOptions {
+  requireDurableStorage?: boolean;
   db?: D1Database | null;
   checkpointSigningKey?: string;
   now?: () => Date;
@@ -234,6 +237,7 @@ export class MultiDomainRouterRepository {
   private readonly db: D1Database | null;
   private readonly checkpointSigningKey: string;
   private readonly nowFn: () => Date;
+  private readonly requireDurableStorage: boolean;
 
   // Per-tenant degraded mode isolation — NEVER a global boolean
   private readonly degradedTenants: Set<string> = new Set();
@@ -247,6 +251,10 @@ export class MultiDomainRouterRepository {
 
   public constructor(options: MultiDomainRouterRepositoryOptions = {}) {
     this.db = options.db ?? null;
+    this.requireDurableStorage = options.requireDurableStorage ?? false;
+    if (this.requireDurableStorage && !this.db) {
+      throw new RouteStorageUnavailableError();
+    }
     if (options.checkpointSigningKey !== undefined) {
       this.checkpointSigningKey = assertNonEmptySigningKey(options.checkpointSigningKey);
     } else if (this.db) {
@@ -255,6 +263,11 @@ export class MultiDomainRouterRepository {
       this.checkpointSigningKey = generateEphemeralSecret();
     }
     this.nowFn = options.now ?? (() => new Date());
+  }
+
+  private handleStorageFailure(tenantId: string): void {
+    if (this.requireDurableStorage) throw new RouteStorageUnavailableError();
+    this.degradedTenants.add(tenantId);
   }
 
   public isTenantDegraded(tenantId: string): boolean {
@@ -366,7 +379,7 @@ export class MultiDomainRouterRepository {
           .bind(tenantId)
           .first();
       } catch {
-        this.degradedTenants.add(tenantId);
+        this.handleStorageFailure(tenantId);
       }
     }
     const storageMode = this.getStorageMode(tenantId);
@@ -418,7 +431,7 @@ export class MultiDomainRouterRepository {
           serverLatencyMs: measureLatencyMs(startMs),
         };
       } catch {
-        this.degradedTenants.add(tenantId);
+        this.handleStorageFailure(tenantId);
       }
     }
 
@@ -602,7 +615,7 @@ export class MultiDomainRouterRepository {
           serverLatencyMs: measureLatencyMs(startMs),
         };
       } catch {
-        this.degradedTenants.add(tenantId);
+        this.handleStorageFailure(tenantId);
       }
     }
 
@@ -796,7 +809,7 @@ export class MultiDomainRouterRepository {
         if (err instanceof ConflictError || err instanceof NotFoundError) {
           throw err;
         }
-        this.degradedTenants.add(tenantId);
+        this.handleStorageFailure(tenantId);
       }
     }
 
@@ -936,7 +949,7 @@ export class MultiDomainRouterRepository {
         if (err instanceof NotFoundError) {
           throw err;
         }
-        this.degradedTenants.add(tenantId);
+        this.handleStorageFailure(tenantId);
       }
     }
 
