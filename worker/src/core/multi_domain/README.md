@@ -20,6 +20,13 @@ fails rather than trying a different provider. Unmapped domains, domains
 with no active match, and the existing verified-recipient path are unchanged.
 No custom SMTP endpoints or DNS changes are enabled by these switches.
 
+An optional deployment-owned `R25_F01_OUTBOUND_FALLBACKS` JSON object maps
+exact lowercase sender domains to one of those same three providers. It is
+used only for an otherwise valid active route whose selected provider has no
+configured sender for that domain. Its named fallback must itself be
+configured. A send attempt that errors or times out is never retried through
+another provider; delivery might already have been accepted.
+
 Set `ENABLE_R25_F01_DISPATCH_DAG=true` to additionally require a bounded
 dispatch path for matched routes. A single ingress can traverse filter nodes
 to a terminal pool-dispatch node. Conditions are limited to `always`, `inbound`,

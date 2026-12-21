@@ -8,6 +8,7 @@ export interface OutboundRoutingBindings {
   ENABLE_R25_F01_OUTBOUND?: string;
   R25_F01_DOMAIN_TENANTS?: string;
   ENABLE_R25_F01_DISPATCH_DAG?: string;
+  R25_F01_OUTBOUND_FALLBACKS?: string;
 }
 
 export async function resolveOutboundProvider(
@@ -54,7 +55,28 @@ export async function dispatchViaOutboundProvider(
   providers: Partial<Record<OutboundProvider, () => Promise<void>>>,
 ): Promise<boolean> {
   const selected = await resolveOutboundProvider(env, senderDomain);
-  const send = selected ? providers[selected] : providers.resend ?? providers.smtp ?? providers.cloudflare;
+  let send = selected ? providers[selected] : providers.resend ?? providers.smtp ?? providers.cloudflare;
+  if (selected && !send && env.R25_F01_OUTBOUND_FALLBACKS !== undefined) {
+    // This override is deployment-owned and only applies before any send
+    // attempt; a provider error could otherwise cause duplicate delivery.
+    let configured: unknown;
+    try {
+      configured = JSON.parse(env.R25_F01_OUTBOUND_FALLBACKS);
+    } catch {
+      throw new Error('Outbound fallback configuration is invalid.');
+    }
+    if (!configured || typeof configured !== 'object' || Array.isArray(configured)) {
+      throw new Error('Outbound fallback configuration is invalid.');
+    }
+    const domain = senderDomain.toLowerCase();
+    if (Object.hasOwn(configured, domain)) {
+      const fallback = (configured as Record<string, unknown>)[domain];
+      if (fallback !== 'resend' && fallback !== 'smtp' && fallback !== 'cloudflare') {
+        throw new Error('Outbound fallback provider is unsupported.');
+      }
+      send = providers[fallback];
+    }
+  }
   if (!send) {
     if (selected) throw new Error('The selected outbound provider is not configured.');
     return false;

@@ -21,6 +21,7 @@ type Bindings = {
     ENABLE_R25_F01_OUTBOUND?: string
     ENABLE_R25_F01_INBOUND?: string
     ENABLE_R25_F01_DISPATCH_DAG?: string
+    R25_F01_OUTBOUND_FALLBACKS?: string
     R25_F01_DOMAIN_TENANTS?: string
     // bindings
     DB: D1Database

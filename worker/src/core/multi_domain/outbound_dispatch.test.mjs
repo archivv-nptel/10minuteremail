@@ -33,7 +33,26 @@ test('dispatch selects only the owned sender domain and never silently reroutes'
     smtp: async () => { throw new Error('SMTP not accepted'); },
     resend: async () => { calls.push('unexpected'); },
   }), /SMTP not accepted/);
+  env.R25_F01_OUTBOUND_FALLBACKS = '{"owned.test":"cloudflare","other.test":"resend"}';
+  await send('OWNED.TEST', env, {
+    resend: async () => { calls.push('wrong provider'); },
+    cloudflare: async () => { calls.push('explicit fallback'); },
+  });
+  await assert.rejects(send('owned.test', env, {
+    resend: async () => { calls.push('wrong provider'); },
+  }), /not configured/);
+  await assert.rejects(send('owned.test', env, {
+    smtp: async () => { throw new Error('delivery uncertain'); },
+    cloudflare: async () => { calls.push('unexpected fallback'); },
+  }), /delivery uncertain/);
+  env.R25_F01_OUTBOUND_FALLBACKS = '{"other.test":"resend"}';
+  await assert.rejects(send('owned.test', env, {
+    resend: async () => { calls.push('wrong domain'); },
+  }), /not configured/);
+  env.R25_F01_OUTBOUND_FALLBACKS = '{"owned.test":"external"}';
+  await assert.rejects(send('owned.test', env, {}), /unsupported/);
+  env.R25_F01_OUTBOUND_FALLBACKS = '{"owned.test":"cloudflare"}';
   await add('e','tenant-a','owned.test','bidirectional','active','resend');
   await assert.rejects(send('owned.test'), /More than one/);
-  assert.deepEqual(calls, ['resend', 'resend', 'smtp']);
+  assert.deepEqual(calls, ['resend', 'resend', 'smtp', 'explicit fallback']);
 });
