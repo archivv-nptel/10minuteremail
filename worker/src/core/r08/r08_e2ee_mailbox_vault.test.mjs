@@ -243,3 +243,43 @@ it('awaits persisted listing from a fresh repository and keeps it tenant-scoped'
     assert.doesNotMatch(JSON.stringify(result), /synthetic listing test/);
   }
 });
+
+it('does not acknowledge or cache new seals when configured D1 fails to write', async () => {
+  const sqlite = createSqliteD1Database();
+  sqlite.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f04-e2ee-vault.sql', import.meta.url), 'utf8'));
+  let rejectWrites = true;
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      if (rejectWrites && sql.includes('INSERT INTO prod_r25_f04_vault_entries')) {
+        stmt.run = async () => ({ success: false, meta: { changes: 0 } });
+      }
+      return stmt;
+    },
+  };
+  const repo = new E2eeMailboxVaultRepository({
+    db,
+    masterKeyMaterial: 'independent-test-material-32-bytes-minimum',
+    sealSecret: 'independent-test-seal-secret-32-bytes-min',
+  });
+  const app = createE2eeMailboxVaultApp({ repository: repo, authConfig: { signingSecret: AUTH_SECRET } });
+  const token = await signProdAuthToken({ actorId: 'editor', tenantId: 'fixture', roles: ['editor'] }, AUTH_SECRET);
+  const send = () => app.request(`${R25_F04_ROUTE_BASE}/seal`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ idempotencyKey: 'failed-write-fixture', mailboxId: 'fixture', keyId: 'k-1', plaintext: 'Synthetic test.' }),
+  });
+  const failed = await send();
+  assert.equal(failed.status, 503);
+  assert.equal((await failed.json()).error.code, 'VAULT_STORAGE_UNAVAILABLE');
+  assert.equal(repo.getUsage('fixture').totalSealedItems, 0);
+  assert.deepEqual(await repo.listEntries('fixture'), []);
+  rejectWrites = false;
+  const stored = await send();
+  assert.equal(stored.status, 201);
+  assert.equal((await stored.json()).replayed, false);
+  const replay = await send();
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).replayed, true);
+  assert.equal(repo.getUsage('fixture').totalSealedItems, 1);
+});

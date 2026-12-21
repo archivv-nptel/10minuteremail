@@ -109,32 +109,39 @@ export function createE2eeMailboxVaultApp(options: E2eeVaultAppOptions = {}): Ho
       );
     }
 
-    const { entry, replayed } = await repo.sealEntry(
-      auth.principal.tenantId,
-      validated.value,
-    );
-    return c.json(
-      {
-        ok: true,
-        replayed,
-        entry,
-        cloudEvent: {
-          specversion: '1.0',
-          type: R25_F04_CLOUDEVENT_TYPE,
-          source: 'urn:aether:r25:10minuteremail:r08-zero-knowledge-e2ee-mailbox-vault',
-          id: `ce_${entry.id}`,
-          subject: entry.id,
-          time: entry.updatedAt,
-          data: {
-            entryId: entry.id,
-            tenantId: entry.tenantId,
-            keyId: entry.keyId,
-            auditChecksum: entry.auditChecksum,
+    try {
+      const { entry, replayed } = await repo.sealEntry(
+        auth.principal.tenantId,
+        validated.value,
+      );
+      return c.json(
+        {
+          ok: true,
+          replayed,
+          entry,
+          cloudEvent: {
+            specversion: '1.0',
+            type: R25_F04_CLOUDEVENT_TYPE,
+            source: 'urn:aether:r25:10minuteremail:r08-zero-knowledge-e2ee-mailbox-vault',
+            id: `ce_${entry.id}`,
+            subject: entry.id,
+            time: entry.updatedAt,
+            data: {
+              entryId: entry.id,
+              tenantId: entry.tenantId,
+              keyId: entry.keyId,
+              auditChecksum: entry.auditChecksum,
+            },
           },
         },
-      },
-      replayed ? 200 : 201,
-    );
+        replayed ? 200 : 201,
+      );
+    } catch (error) {
+      if (error instanceof VaultDomainError) {
+        return c.json({ ok: false, error: { code: error.code, message: error.message } }, error.status);
+      }
+      throw error;
+    }
   });
 
   app.put(`${R25_F04_ROUTE_BASE}/entries/:id/rotate`, async (c) => {

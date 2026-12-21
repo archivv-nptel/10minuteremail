@@ -137,6 +137,10 @@ async function computeVaultAuditSeal(secret: string, payload: string): Promise<s
   return hex;
 }
 
+function unavailableVaultStorage(): VaultDomainError {
+  return new VaultDomainError('VAULT_STORAGE_UNAVAILABLE', 'Vault storage is unavailable.', 503);
+}
+
 function hydrateEntryFromD1Row(row: D1VaultEntryRow): VaultEntryRecord {
   return {
     id: row.id,
@@ -246,9 +250,10 @@ export class E2eeMailboxVaultRepository {
   }
 
   private async persistToD1(entry: VaultEntryRecord): Promise<void> {
-    if (!this.db || this.degradedTenants.has(entry.tenantId)) return;
+    if (!this.db) return;
+    if (this.degradedTenants.has(entry.tenantId)) throw unavailableVaultStorage();
     try {
-      await this.db
+      const persisted = await this.db
         .prepare(
           `INSERT INTO prod_r25_f04_vault_entries
            (id, tenant_id, idempotency_key, mailbox_id, key_id, iv_b64, ciphertext_b64,
@@ -279,8 +284,9 @@ export class E2eeMailboxVaultRepository {
           entry.updatedAt,
         )
         .run();
+      if (!persisted.success || persisted.meta.changes !== 1) throw unavailableVaultStorage();
     } catch {
-      this.degradedTenants.add(entry.tenantId);
+      throw unavailableVaultStorage();
     }
   }
 
@@ -391,7 +397,8 @@ export class E2eeMailboxVaultRepository {
     const started = performance.now();
     const idemKey = `${tenantId}::${input.idempotencyKey}`;
 
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    if (this.db) {
+      if (this.degradedTenants.has(tenantId)) throw unavailableVaultStorage();
       try {
         const row = await this.db
           .prepare(
@@ -409,7 +416,7 @@ export class E2eeMailboxVaultRepository {
           return { entry: existing, replayed: true };
         }
       } catch {
-        this.degradedTenants.add(tenantId);
+        throw unavailableVaultStorage();
       }
     }
 
@@ -483,10 +490,10 @@ export class E2eeMailboxVaultRepository {
       updatedAt: nowIso,
     };
 
+    await this.persistToD1(entry);
     this.entriesByCompositeKey.set(this.compositeKey(tenantId, id), entry);
     this.idempotencyIndex.set(idemKey, id);
     this.incrementUsage(tenantId, nowIso);
-    await this.persistToD1(entry);
 
     return { entry, replayed: false };
   }
