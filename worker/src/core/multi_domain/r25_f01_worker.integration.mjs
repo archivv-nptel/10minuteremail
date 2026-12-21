@@ -46,4 +46,41 @@ test('bundled Worker gates router registration, auth and durable reads', async (
   assert.deepEqual(body.routes, []);
   assert.equal((await send(path + '?tenantId=tenant-b', env, token)).status, 403);
   assert.equal((await send('/api/settings', env, token)).status, 401);
+
+  // Same built Worker, now exercising the actual inbound email entry point.
+  db.exec(`CREATE TABLE address (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    INSERT INTO address(name) VALUES ('box@owned.test');
+    CREATE TABLE raw_mails (id INTEGER PRIMARY KEY, source TEXT, address TEXT, raw TEXT, message_id TEXT);
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+    INSERT INTO prod_r25_f01_domain_routes
+      (id,tenant_id,idempotency_key,domain,direction,status,target_pool,dag_rules_json,audit_checksum,created_at,updated_at)
+      VALUES ('in','tenant-a','in','owned.test','inbound','active','mailbox-only','{}','fixture','now','now');`);
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (!sql.startsWith('INSERT INTO raw_mails')) return statement;
+    const run = statement.run.bind(statement);
+    statement.run = async () => {
+      const result = await run();
+      result.meta.last_row_id = await prepare('SELECT last_insert_rowid() AS id').first('id');
+      return result;
+    };
+    return statement;
+  };
+  const emailEnv = { ...env, ENABLE_R25_F01_INBOUND: 'true', R25_F01_DOMAIN_TENANTS: '{"owned.test":"tenant-a"}' };
+  const raw = "From: fixture@example.test\r\nSubject: Local test\r\n\r\nSample";
+  const rejects = [];
+  const deliver = (to) => worker.email({
+    to, from: 'fixture@example.test', headers: new Headers({ 'Message-ID': '<fixture>' }),
+    raw: new Response(raw).body, rawSize: raw.length, setReject: (reason) => rejects.push(reason),
+    forward: () => assert.fail('mailbox-only must not forward'),
+  }, emailEnv, {});
+  await deliver('box@owned.test');
+  assert.deepEqual(rejects, []);
+  const stored = await db.prepare('SELECT address, raw FROM raw_mails').first();
+  assert.equal(stored.address, 'box@owned.test');
+  assert.equal(stored.raw, raw);
+  await deliver('missing@owned.test');
+  assert.deepEqual(rejects, ['Unknown address']);
+  assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 1);
 });
