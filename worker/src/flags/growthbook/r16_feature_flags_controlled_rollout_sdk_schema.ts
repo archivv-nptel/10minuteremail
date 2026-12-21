@@ -126,16 +126,31 @@ function parseTargetingRules(raw: unknown): ValidationResult<TargetingRule[]> {
     const attribute = typeof obj.attribute === 'string' ? obj.attribute.trim() : '';
     const equals = typeof obj.equals === 'string' ? obj.equals.trim() : '';
     const variant = typeof obj.variant === 'string' ? obj.variant.trim() : '';
-    if (!attribute || !equals || !variant) {
+    if (!attribute || attribute.length > 128 || !equals || equals.length > 512 || !variant || variant.length > 48) {
       return {
         ok: false,
         code: 'VALIDATION_ERROR',
-        message: 'Each targeting rule requires non-empty attribute, equals, and variant.',
+        message: 'Targeting rules require attribute (1..128 chars), equals (1..512), and variant (1..48).',
       };
     }
     out.push({ attribute, equals, variant });
   }
   return { ok: true, value: out };
+}
+
+export function validateVariantReferences(
+  variants: readonly FlagVariant[],
+  defaultVariant: string,
+  rules: readonly TargetingRule[],
+): ValidationResult<true> {
+  const keys = new Set(variants.map((variant) => variant.key));
+  if (!keys.has(defaultVariant)) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: 'defaultVariant must be a declared variant.' };
+  }
+  if (rules.some((rule) => !keys.has(rule.variant))) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: 'Each targeting rule must point to a declared variant.' };
+  }
+  return { ok: true, value: true };
 }
 
 export function validateCreateFeatureFlagInput(raw: unknown): ValidationResult<CreateFeatureFlagInput> {
@@ -173,6 +188,8 @@ export function validateCreateFeatureFlagInput(raw: unknown): ValidationResult<C
   if (!defaultVariant || defaultVariant.length > 48) {
     return { ok: false, code: 'VALIDATION_ERROR', message: 'defaultVariant must be 1..48 chars.' };
   }
+  const references = validateVariantReferences(variantsRes.value, defaultVariant, rulesRes.value);
+  if (!references.ok) return references;
   let salt: string | undefined;
   if (obj.salt !== undefined) {
     if (typeof obj.salt !== 'string' || obj.salt.trim().length < 2 || obj.salt.trim().length > 64) {
@@ -257,17 +274,21 @@ export function validateEvaluateFeatureFlagInput(raw: unknown): ValidationResult
   if (!subjectId || subjectId.length > 128) {
     return { ok: false, code: 'VALIDATION_ERROR', message: 'subjectId must be 1..128 chars.' };
   }
-  const attributes: Record<string, string> = {};
+  const attributePairs: [string, string][] = [];
   if (obj.attributes !== undefined) {
     if (!obj.attributes || typeof obj.attributes !== 'object' || Array.isArray(obj.attributes)) {
       return { ok: false, code: 'VALIDATION_ERROR', message: 'attributes must be a string-keyed object.' };
     }
-    for (const [k, v] of Object.entries(obj.attributes as Record<string, unknown>)) {
-      if (typeof v !== 'string') {
-        return { ok: false, code: 'VALIDATION_ERROR', message: 'All attribute values must be strings.' };
+    const entries = Object.entries(obj.attributes as Record<string, unknown>);
+    if (entries.length > 32) {
+      return { ok: false, code: 'VALIDATION_ERROR', message: 'At most 32 attributes are supported.' };
+    }
+    for (const [k, v] of entries) {
+      if (!k || k.length > 128 || typeof v !== 'string' || v.length > 512) {
+        return { ok: false, code: 'VALIDATION_ERROR', message: 'Attribute names must be 1..128 chars and string values at most 512 chars.' };
       }
-      attributes[k] = v;
+      attributePairs.push([k, v]);
     }
   }
-  return { ok: true, value: { subjectId, attributes } };
+  return { ok: true, value: { subjectId, attributes: Object.fromEntries(attributePairs) } };
 }

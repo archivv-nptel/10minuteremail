@@ -1,4 +1,8 @@
 import {
+  validateCreateFeatureFlagInput,
+  validateUpdateFeatureFlagInput,
+  validateEvaluateFeatureFlagInput,
+  validateVariantReferences,
   type CreateFeatureFlagInput,
   type EvaluateFeatureFlagInput,
   type FeatureFlagRecord,
@@ -127,6 +131,11 @@ export function evaluateFeatureFlag(
   input: EvaluateFeatureFlagInput,
 ): FlagEvaluationResult {
   const started = Date.now();
+  const context = validateEvaluateFeatureFlagInput(input);
+  if (!context.ok) throw new TypeError(context.message);
+  input = context.value;
+  const config = validateVariantReferences(record.variants, record.defaultVariant, record.targetingRules);
+  if (!config.ok) throw new TypeError(config.message);
   const hash = murmurHash3_32(`${record.tenantId}:${record.flagKey}:${record.salt}:${input.subjectId}`, 1337);
   const bucket = hash % 100;
 
@@ -144,7 +153,7 @@ export function evaluateFeatureFlag(
 
   const attrs = input.attributes ?? {};
   for (const rule of record.targetingRules) {
-    if (attrs[rule.attribute] === rule.equals) {
+    if (Object.hasOwn(attrs, rule.attribute) && attrs[rule.attribute] === rule.equals) {
       return {
         flagKey: record.flagKey,
         subjectId: input.subjectId,
@@ -274,6 +283,9 @@ export class FeatureFlagRepository {
     input: CreateFeatureFlagInput,
     idempotencyKey?: string | null,
   ): Promise<{ record: FeatureFlagRecord; deduplicated: boolean }> {
+    const checked = validateCreateFeatureFlagInput(input);
+    if (!checked.ok) throw new TypeError(checked.message);
+    input = checked.value;
     const started = Date.now();
     const cleanKey = idempotencyKey?.trim() || null;
     if (cleanKey) {
@@ -372,10 +384,15 @@ export class FeatureFlagRepository {
       );
     }
 
+    const checked = validateUpdateFeatureFlagInput(input);
+    if (!checked.ok) throw new TypeError(checked.message);
+    input = checked.value;
     const nextRollout = input.rolloutPercentage ?? existing.rolloutPercentage;
     const nextVariants = input.variants ?? existing.variants;
     const nextRules = input.targetingRules ?? existing.targetingRules;
     const nextDefault = input.defaultVariant ?? existing.defaultVariant;
+    const references = validateVariantReferences(nextVariants, nextDefault, nextRules);
+    if (!references.ok) throw new TypeError(references.message);
     const nextStatus = input.status ?? existing.status;
     const nextVersion = existing.version + 1;
     const now = new Date().toISOString();

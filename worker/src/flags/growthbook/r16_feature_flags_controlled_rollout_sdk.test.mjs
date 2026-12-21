@@ -145,3 +145,32 @@ test('R25-F25 MurmurHash3 sticky bucketing is deterministic and respects targeti
   assert.equal(await repo.getById('tenant-a', created.record.id), null);
   assert.equal(await repo.countUsageEvents('tenant-a'), usageBefore + 1);
 });
+
+test('rejects undeclared variants after partial edits without changing the stored flag or usage', async () => {
+  const db = createSqliteD1();
+  const repo = new FeatureFlagRepository(db, 'fixture-only-key');
+  const config = {
+    flagKey: 'report-preview',
+    rolloutPercentage: 70,
+    variants: [{ key: 'control', weight: 70 }, { key: 'preview', weight: 30 }],
+    defaultVariant: 'control',
+    targetingRules: [{ attribute: 'plan', equals: 'team', variant: 'preview' }],
+  };
+  assert.equal(validateCreateFeatureFlagInput({ ...config, defaultVariant: 'retired' }).ok, false);
+  await assert.rejects(() => repo.create('tenant', {
+    ...config, targetingRules: [{ attribute: 'plan', equals: 'team', variant: 'retired' }],
+  }), /declared variant/);
+  const { record } = await repo.create('tenant', config);
+  await assert.rejects(() => repo.update('tenant', record.id, {
+    expectedVersion: 1, variants: [{ key: 'control', weight: 100 }],
+  }), /declared variant/);
+  assert.deepEqual(await repo.getById('tenant', record.id), record);
+  await assert.rejects(() => repo.evaluate('tenant', record.id,
+    { subjectId: 'fixture', attributes: { plan: 'a'.repeat(513) } }), /512/);
+  assert.equal(await repo.countUsageEvents('tenant'), 1);
+  const updated = await repo.update('tenant', record.id, {
+    expectedVersion: 1, variants: [{ key: 'control', weight: 100 }], targetingRules: [],
+  });
+  const result = await repo.evaluate('tenant', updated.id, { subjectId: 'fixture', attributes: { plan: 'team' } });
+  assert.equal(result.assignedVariant, 'control');
+});
