@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
-import MimeSmimeParserPanel, { type MimeJobRow } from '../components/prod/MimeSmimeParserPanel.vue';
 import {
   createProdSuiteClient,
   ProdApiError,
   PROD_ALL_ENDPOINTS,
   type ProdAuthCredentials,
 } from '../api/prodSuite';
+import MimeSmimeParserPanel, { type MimeJobRow } from '../components/prod/MimeSmimeParserPanel.vue';
 
 type FeatureKey = 'domains' | 'mimeParser' | 'otpExtract' | 'e2eeVault' | 'dnsAuth' | 'phishingSandbox' | 'transactionalBatch' | 'jmapBridge' | 'rebacIsolation' | 'aiRouterDlp' | 'telemetryHook' | 'mcpContract' | 'cloudeventsBridge' | 'hybridSearch' | 'ciQualitySuite' | 'sdkV1Grants' | 'storagePartitions' | 'sensitiveVault' | 'onboardingImporter' | 'billingMetering' | 'edgePerf' | 'crdtSnapshots' | 'biReportSchedules' | 'pdfExports' | 'featureFlags' | 'brandedEmails' | 'enterpriseScim' | 'graphRag' | 'voiceSessions' | 'ocrJobs' | 'sovereignDeploy' | 'pluginRuntime' | 'i18nBundles' | 'pwaSync' | 'autonomousAgent' | 'geoReplication' | 'federationLinks' | 'standaloneWeb' | 'desktopClients' | 'platformIntegration' | 'dualEdge' | 'reverseAlias' | 'breachRadar' | 'otpMagicLink' | 'ciEphemeralInbox' | 'emailQaLinter' | 'dmarcForensicHub' | 'dkimRotation' | 'trackerProxy' | 'pgpMlsRelay' | 'agentInboxes' | 'transactionalStreams' | 'bimiMtasts' | 'mimeWebhooks' | 'becQuarantine' | 'attachmentCdr' | 'smartAliases' | 'burnAliases' | 'ipWarmup' | 'emailApiShim' | 'statelessRelays' | 'presendGates' | 'bounceSuppressions' | 'domainOnboarding' | 'virtualSmtp' | 'autoAliases' | 's3Streamer' | 'seedMonitors' | 'sovereignPins' | 'newsletterDigests' | 'arcSeals' | 'oneClickUnsub' | 'webhookFanout' | 'promptFirewall' | 'wormArchives' | 'abuseBreakers' | 'mcpInboxes' | 'edgeMxRouter' | 'openWeightModels' | 'nlExecutions';
 type ViewState = 'loading' | 'error' | 'empty' | 'healthy';
@@ -1558,7 +1558,7 @@ function getDefaultPatchPayload(record: ProdRecord): Record<string, unknown> {
   const expectedVersion = record.version;
   switch (activeTab.value) {
     case 'domains': return { expectedVersion, status: record.status === 'active' ? 'verified' : 'active' };
-    case 'mimeParser': return { expectedVersion, status: 'archived' };
+    case 'mimeParser': return { expectedVersion, status: 'verified' };
     case 'otpExtract': return { expectedVersion, status: 'confirmed' };
     case 'e2eeVault': return { expectedVersion, label: `${record.title} (v${expectedVersion + 1})` };
     case 'dnsAuth': return { expectedVersion, dmarcPolicy: 'reject' };
@@ -2195,6 +2195,17 @@ async function handleStreamProgress(): Promise<void> {
         </button>
       </div>
 
+      <MimeSmimeParserPanel
+        v-else-if="viewState === 'healthy' && activeTab === 'mimeParser' && mimeJobs.length > 0"
+        :state="isDegraded ? 'degraded' : 'healthy'"
+        :jobs="mimeJobs"
+        :total-parsed-messages="mimeUsage"
+        :busy="actionInFlight"
+        @refresh="loadActiveFeature"
+        @archive="archiveMimeJob"
+        @delete="deleteMimePanelJob"
+      />
+
       <div
         v-else-if="viewState === 'empty'"
         data-testid="empty-state"
@@ -2208,17 +2219,7 @@ async function handleStreamProgress(): Promise<void> {
         data-testid="healthy-state"
         class="records-section"
       >
-        <MimeSmimeParserPanel
-          v-if="activeTab === 'mimeParser' && mimeJobs.length > 0"
-          :state="isDegraded ? 'degraded' : 'healthy'"
-          :jobs="mimeJobs"
-          :total-parsed-messages="mimeUsage"
-          :busy="actionInFlight"
-          @refresh="loadActiveFeature"
-          @archive="archiveMimeJob"
-          @delete="deleteMimePanelJob"
-        />
-        <table v-else class="records-table">
+        <table class="records-table">
           <thead>
             <tr>
               <th scope="col">ID</th>
