@@ -26,6 +26,17 @@ export type {
   UpdateOutboxEventInput,
 };
 
+export class CloudEventsInputError extends Error {
+  readonly status = 400;
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+    this.name = "CloudEventsInputError";
+  }
+}
+
 export class CloudEventsConflictError extends Error {
   public readonly code: string;
   public readonly status: number;
@@ -77,7 +88,7 @@ function normalizeForCanonicalJson(value: unknown): unknown {
   }
   if (typeof value === "object" && value !== null) {
     const record = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
+    const sorted = Object.create(null) as Record<string, unknown>;
     const keys = Object.keys(record).sort();
     for (const key of keys) {
       const entry = record[key];
@@ -194,12 +205,15 @@ export class CloudEventsOutboxRepository {
   public async enqueueEvent(
     tenantId: string,
     actorId: string,
-    input: EnqueueCloudEventInput,
+    request: EnqueueCloudEventInput,
     idempotencyKey?: string,
   ): Promise<EnqueueCloudEventResult> {
     const startedAt = Date.now();
     const safeTenantId = requireNonEmptyIdentifier(tenantId, "tenantId");
     const safeActorId = requireNonEmptyIdentifier(actorId, "actorId");
+    const validation = validateEnqueueCloudEventInput(request);
+    if (!validation.ok) throw new CloudEventsInputError(validation.code, validation.message);
+    const input = validation.value;
     const normalizedIdempotencyKey =
       typeof idempotencyKey === "string" && idempotencyKey.trim().length > 0
         ? idempotencyKey.trim()
@@ -406,12 +420,16 @@ export class CloudEventsOutboxRepository {
     tenantId: string,
     actorId: string,
     id: string,
-    input: UpdateOutboxEventInput,
+    request: UpdateOutboxEventInput,
   ): Promise<CloudEventOutboxRecord> {
     const startedAt = Date.now();
     const safeTenantId = requireNonEmptyIdentifier(tenantId, "tenantId");
     const safeActorId = requireNonEmptyIdentifier(actorId, "actorId");
     const safeId = requireNonEmptyIdentifier(id, "id");
+
+    const validation = validateUpdateOutboxEventInput(request);
+    if (!validation.ok) throw new CloudEventsInputError(validation.code, validation.message);
+    const input = validation.value;
 
     const existing = await this.getEvent(safeTenantId, safeId);
     if (existing === null) {

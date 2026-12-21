@@ -409,7 +409,7 @@ it("rolls back when ledger persistence fails and replays concurrent enqueues onc
   const { db, sqlite, outboxSize, ledger } = createInMemoryD1();
   const repo = new CloudEventsOutboxRepository(db, "synthetic-signing-secret");
   const input = {
-    eventType: "test.fixture",
+    eventType: "com.example.fixture",
     eventSource: "/test",
     subject: "synthetic",
     targetWebhookUrl: "https://example.invalid/unused",
@@ -439,4 +439,30 @@ it("rolls back when ledger persistence fails and replays concurrent enqueues onc
   sqlite.exec("DROP TRIGGER fail_meter");
   await repo.deleteEvent("tenant-a", "actor-a", id);
   await assert.rejects(() => repo.enqueueEvent("tenant-a", "actor-a", input, "fixture-key"), CloudEventsConflictError);
+});
+
+it("rejects oversized or non-JSON evidence at the repository boundary before persisting", async () => {
+  const { db, outboxSize, ledger } = createInMemoryD1();
+  const repo = new CloudEventsOutboxRepository(db, "synthetic-signing-secret");
+  const input = {
+    eventType: "com.example.fixture", eventSource: "/test", subject: "synthetic",
+    targetWebhookUrl: "https://example.invalid/unused", payload: { fixture: true },
+  };
+  let deep = {};
+  for (let i = 0; i < 30; i += 1) deep = { next: deep };
+  for (const payload of [{ text: "x".repeat(65_537) }, { value: Infinity }, deep]) {
+    await assert.rejects(
+      () => repo.enqueueEvent("tenant-a", "actor-a", { ...input, payload }),
+      { code: "INVALID_PAYLOAD" },
+    );
+  }
+  assert.equal(outboxSize(), 0);
+  assert.equal(ledger().length, 0);
+  const result = await repo.enqueueEvent("tenant-a", "actor-a", input);
+  await assert.rejects(
+    () => repo.updateEvent("tenant-a", "actor-a", result.record.id, {
+      expectedVersion: 1, deliveryState: "unknown",
+    }), { code: "INVALID_DELIVERY_STATE" },
+  );
+  assert.equal(ledger().length, 1);
 });

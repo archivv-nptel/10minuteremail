@@ -237,6 +237,40 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   return false;
 }
 
+function isBoundedJson(root: unknown): boolean {
+  const stack = [{ value: root, depth: 0 }];
+  let pending = 1;
+  let characters = 0;
+  const maxBytes = 65_536;
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) break;
+    const { value, depth } = current;
+    if (depth > 16) return false;
+    if (typeof value === "string") {
+      characters += value.length;
+    } else if (typeof value === "number") {
+      if (!Number.isFinite(value)) return false;
+    } else if (typeof value === "object" && value !== null) {
+      if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype &&
+          Object.getPrototypeOf(value) !== null) return false;
+      const keys = Object.keys(value);
+      pending += keys.length;
+      if (pending > 4096 || (Array.isArray(value) && keys.length !== value.length)) return false;
+      for (const key of keys) {
+        characters += key.length;
+        const property = Object.getOwnPropertyDescriptor(value, key);
+        if (property === undefined || !("value" in property)) return false;
+        stack.push({ value: property.value, depth: depth + 1 });
+      }
+    } else if (value !== null && typeof value !== "boolean") {
+      return false;
+    }
+    if (characters > maxBytes) return false;
+  }
+  return new TextEncoder().encode(JSON.stringify(root)).byteLength <= maxBytes;
+}
+
 export function validateEnqueueCloudEventInput(
   raw: unknown,
 ): ValidationResult<EnqueueCloudEventInput> {
@@ -359,12 +393,12 @@ export function validateEnqueueCloudEventInput(
   }
 
   try {
-    JSON.stringify(payloadRaw);
+    if (!isBoundedJson(payloadRaw)) throw new Error("Invalid payload budget");
   } catch {
     return {
       ok: false,
       code: "INVALID_PAYLOAD",
-      message: "payload must be JSON-serializable.",
+      message: "payload must be JSON data within 64 KiB, 16 levels, and 4096 nodes.",
     };
   }
 
