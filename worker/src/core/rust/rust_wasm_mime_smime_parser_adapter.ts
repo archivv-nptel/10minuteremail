@@ -353,78 +353,73 @@ export class MimeSmimeParserRepository {
   }
 
   private async persistJobToD1(
+    db: D1Database,
     job: MimeParseJobRecord,
     tenantId: string,
     byteLength: number,
   ): Promise<void> {
-    if (!this.db || this.degradedTenants.has(tenantId)) return;
-    try {
-      const jobStatement = this.db
+    const jobStatement = db
+      .prepare(
+        `INSERT INTO prod_r25_f02_mime_jobs
+         (id, tenant_id, idempotency_key, subject, sender, part_count, attachment_count,
+          smime_signed, smime_verified, content_sha256, parsed_summary_json, status, version,
+          audit_checksum, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(tenant_id, id) DO UPDATE SET
+           subject = excluded.subject,
+           sender = excluded.sender,
+           status = excluded.status,
+           version = excluded.version,
+           audit_checksum = excluded.audit_checksum,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        job.id,
+        job.tenantId,
+        job.idempotencyKey,
+        job.subject,
+        job.sender,
+        job.partCount,
+        job.attachmentCount,
+        job.smime.signed ? 1 : 0,
+        job.smime.verified ? 1 : 0,
+        job.contentSha256,
+        JSON.stringify({ parts: job.parts, smime: job.smime }),
+        job.status,
+        job.version,
+        job.auditChecksum,
+        job.createdAt,
+        job.updatedAt,
+      );
+
+    const partStatements = [];
+    for (const part of job.parts) {
+      partStatements.push(db
         .prepare(
-          `INSERT INTO prod_r25_f02_mime_jobs
-           (id, tenant_id, idempotency_key, subject, sender, part_count, attachment_count,
-            smime_signed, smime_verified, content_sha256, parsed_summary_json, status, version,
-            audit_checksum, created_at, updated_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-           ON CONFLICT(tenant_id, id) DO UPDATE SET
-             subject = excluded.subject,
-             sender = excluded.sender,
-             status = excluded.status,
-             version = excluded.version,
-             audit_checksum = excluded.audit_checksum,
-             updated_at = excluded.updated_at`,
+          `INSERT INTO prod_r25_f02_mime_parts
+           (job_id, tenant_id, part_index, content_type, filename, byte_size, sha256_hex)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+           ON CONFLICT(tenant_id, job_id, part_index) DO NOTHING`,
         )
         .bind(
           job.id,
           job.tenantId,
-          job.idempotencyKey,
-          job.subject,
-          job.sender,
-          job.partCount,
-          job.attachmentCount,
-          job.smime.signed ? 1 : 0,
-          job.smime.verified ? 1 : 0,
-          job.contentSha256,
-          JSON.stringify({ parts: job.parts, smime: job.smime }),
-          job.status,
-          job.version,
-          job.auditChecksum,
-          job.createdAt,
-          job.updatedAt,
-        );
-
-      const partStatements = [];
-      for (const part of job.parts) {
-        partStatements.push(this.db
-          .prepare(
-            `INSERT INTO prod_r25_f02_mime_parts
-             (job_id, tenant_id, part_index, content_type, filename, byte_size, sha256_hex)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(tenant_id, job_id, part_index) DO NOTHING`,
-          )
-          .bind(
-            job.id,
-            job.tenantId,
-            part.partIndex,
-            part.contentType,
-            part.filename,
-            part.byteSize,
-            part.sha256Hex,
-          ));
-      }
-      const usageStatement = this.db.prepare(
-        `INSERT INTO prod_r25_f02_usage (tenant_id, total_parsed_messages, total_bytes_processed, updated_at)
-         VALUES (?1, 1, ?2, ?3)
-         ON CONFLICT(tenant_id) DO UPDATE SET
-           total_parsed_messages = total_parsed_messages + 1,
-           total_bytes_processed = total_bytes_processed + excluded.total_bytes_processed,
-           updated_at = excluded.updated_at`,
-      ).bind(tenantId, byteLength, job.createdAt);
-      await this.db.batch([jobStatement, ...partStatements, usageStatement]);
-    } catch {
-      // Isolate degraded fallback strictly to the failing tenant
-      this.degradedTenants.add(tenantId);
+          part.partIndex,
+          part.contentType,
+          part.filename,
+          part.byteSize,
+          part.sha256Hex,
+        ));
     }
+    const usageStatement = db.prepare(
+      `INSERT INTO prod_r25_f02_usage (tenant_id, total_parsed_messages, total_bytes_processed, updated_at)
+       VALUES (?1, 1, ?2, ?3)
+       ON CONFLICT(tenant_id) DO UPDATE SET
+         total_parsed_messages = total_parsed_messages + 1,
+         total_bytes_processed = total_bytes_processed + excluded.total_bytes_processed,
+         updated_at = excluded.updated_at`,
+    ).bind(tenantId, byteLength, job.createdAt);
+    await db.batch([jobStatement, ...partStatements, usageStatement]);
   }
 
   private listJobsFromMemory(tenantId: string): MimeParseJobRecord[] {
@@ -498,6 +493,29 @@ export class MimeSmimeParserRepository {
     }
   }
 
+  private async readPersistedReplay(
+    db: D1Database,
+    tenantId: string,
+    idempotencyKey: string,
+    started: number,
+  ): Promise<MimeParseJobRecord | null> {
+    const row = await db
+      .prepare(
+        `SELECT id, tenant_id, idempotency_key, subject, sender, part_count, attachment_count,
+                smime_signed, smime_verified, content_sha256, parsed_summary_json, status,
+                version, audit_checksum, created_at, updated_at
+         FROM prod_r25_f02_mime_jobs
+         WHERE tenant_id = ?1 AND idempotency_key = ?2
+         LIMIT 1`,
+      )
+      .bind(tenantId, idempotencyKey)
+      .first<D1MimeJobRow>();
+    if (!row) return null;
+    const existing = hydrateJobFromD1Row(row);
+    existing.serverLatencyMs = Number((performance.now() - started).toFixed(3));
+    return existing;
+  }
+
   async parseAndStore(
     tenantId: string,
     input: ParseMimeInput,
@@ -505,25 +523,11 @@ export class MimeSmimeParserRepository {
     const started = performance.now();
     const idemKey = `${tenantId}::${input.idempotencyKey}`;
 
-    // Check D1 for idempotency replay when D1 is active
-    if (this.db && !this.degradedTenants.has(tenantId)) {
+    const db = this.db;
+    if (db && !this.degradedTenants.has(tenantId)) {
       try {
-        const row = await this.db
-          .prepare(
-            `SELECT id, tenant_id, idempotency_key, subject, sender, part_count, attachment_count,
-                    smime_signed, smime_verified, content_sha256, parsed_summary_json, status,
-                    version, audit_checksum, created_at, updated_at
-             FROM prod_r25_f02_mime_jobs
-             WHERE tenant_id = ?1 AND idempotency_key = ?2
-             LIMIT 1`,
-          )
-          .bind(tenantId, input.idempotencyKey)
-          .first<D1MimeJobRow>();
-        if (row) {
-          const existing = hydrateJobFromD1Row(row);
-          existing.serverLatencyMs = Number((performance.now() - started).toFixed(3));
-          return { job: existing, replayed: true };
-        }
+        const existing = await this.readPersistedReplay(db, tenantId, input.idempotencyKey, started);
+        if (existing) return { job: existing, replayed: true };
       } catch {
         this.degradedTenants.add(tenantId);
       }
@@ -640,10 +644,21 @@ export class MimeSmimeParserRepository {
       updatedAt: nowIso,
     };
 
+    if (db && !this.degradedTenants.has(tenantId)) {
+      try {
+        await this.persistJobToD1(db, job, tenantId, rawBytes);
+      } catch {
+        // A conflicting insert rolls back the job, parts and usage batch.
+        // Read the durable winner before considering an in-memory write.
+        const winner = await this.readPersistedReplay(db, tenantId, input.idempotencyKey, started)
+          .catch(() => null);
+        if (winner) return { job: winner, replayed: true };
+        this.degradedTenants.add(tenantId);
+      }
+    }
     this.jobsByCompositeKey.set(this.compositeKey(tenantId, id), job);
     this.idempotencyIndex.set(idemKey, id);
     this.incrementUsage(tenantId, rawBytes, nowIso);
-    await this.persistJobToD1(job, tenantId, rawBytes);
 
     return { job, replayed: false };
   }

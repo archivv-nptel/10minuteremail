@@ -56,6 +56,32 @@ function withSqliteBatch(db) {
 }
 
 describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)', () => {
+  it('replays the durable winner when two writers share a MIME idempotency key', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+    const makeRepo = () => new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
+    const tenant = 'tenant-race';
+    const input = { idempotencyKey: 'race-key', rawMime: SAMPLE_MULTIPART_MIME };
+    const batch = db.batch.bind(db);
+    let winner;
+    db.batch = async (statements) => {
+      db.batch = batch;
+      winner = await makeRepo().parseAndStore(tenant, input);
+      return batch(statements);
+    };
+    const repo = makeRepo();
+    const replay = await repo.parseAndStore(tenant, input);
+    assert.equal(winner.replayed, false);
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.job.id, winner.job.id);
+    assert.equal(repo.isTenantDegraded(tenant), false);
+    assert.equal((await repo.readUsage(tenant)).totalParsedMessages, 1);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f02_mime_parts').first('count'), 2);
+    const other = await makeRepo().parseAndStore('tenant-other', input);
+    assert.equal(other.replayed, false);
+    assert.notEqual(other.job.id, winner.job.id);
+  });
+
   it('rolls back durable MIME job creation when a part write fails', async () => {
     const db = withSqliteBatch(createSqliteD1Database());
     db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
