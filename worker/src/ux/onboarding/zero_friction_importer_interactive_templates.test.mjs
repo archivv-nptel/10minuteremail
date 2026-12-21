@@ -147,13 +147,13 @@ test('STARTER_TEMPLATES catalog and input validators enforce contract', () => {
 
 test('parseAliasImport handles CSV and JSON with deduplication and invalid counting', () => {
   const csvWithHeader = [
-    'email,team',
-    'Support@Acme.IO,Tier 1',
-    'support@acme.io,Duplicate',
-    'billing+ops@acme.io,Finance',
-    'not-an-email,Bad',
-    'double..dot@acme.io,Bad',
-    'missing-tld@localhost,Bad',
+    'email',
+    'Support@Acme.IO',
+    'support@acme.io',
+    'billing+ops@acme.io',
+    'not-an-email',
+    'double..dot@acme.io',
+    'missing-tld@localhost',
   ].join('\n');
 
   const csvResult = parseAliasImport(csvWithHeader, 'csv');
@@ -225,7 +225,7 @@ test('createProgress auto-advances stage, computes SHA-256/HMAC-SHA256 integrity
       {
         workspaceName: 'Alpha Support',
         templateId: 'saas_support',
-        rawImportText: 'Help@Alpha.io, help@alpha.io, invalid-address',
+        rawImportText: 'Help@Alpha.io\nhelp@alpha.io\ninvalid-address',
         importFormat: 'csv',
       },
       'idem-alpha-1',
@@ -428,4 +428,24 @@ test('deleteProgress soft-deletes record, preserves immutable ledger, and enforc
   } finally {
     sqlite.close();
   }
+});
+
+test('rejects non-alias columns and oversized uploads without writing onboarding rows', async () => {
+  const { sqlite, d1 } = createSqliteD1Harness();
+  const repo = new OnboardingImporterRepository(d1, 'synthetic-import-signing-secret');
+  const input = { workspaceName: 'Fixture import', templateId: 'saas_support' };
+  for (const candidate of [
+    { importFormat: 'csv', rawImportText: 'email,notes\nfixture@example.com,synthetic private note' },
+    { importFormat: 'json', rawImportText: JSON.stringify([{ email: 'fixture@example.com', notes: 'synthetic private note' }]) },
+    { importFormat: 'csv', rawImportText: 'x'.repeat(131_073) },
+    { importFormat: 'json', rawImportText: JSON.stringify(Array(2001).fill('fixture@example.com')) },
+  ]) {
+    await assert.rejects(
+      () => repo.createProgress('tenant-fixture', 'actor-fixture', { ...input, ...candidate }),
+      /import/i,
+    );
+  }
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM f19_onboarding_progress').get().n, 0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM f19_onboarding_usage_ledger').get().n, 0);
+  sqlite.close();
 });

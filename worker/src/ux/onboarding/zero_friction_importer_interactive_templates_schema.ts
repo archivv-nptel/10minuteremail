@@ -227,44 +227,22 @@ const CSV_HEADER_NAMES = new Set([
   'alias_email',
 ]);
 
+const MAX_IMPORT_BYTES = 128 * 1024;
+const MAX_IMPORT_ROWS = 2000;
+
+function isWithinImportBudget(text: string): boolean {
+  return text.length <= MAX_IMPORT_BYTES && new TextEncoder().encode(text).byteLength <= MAX_IMPORT_BYTES;
+}
+
 function parseCsvCandidates(rawText: string): string[] {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  if (lines.length === 0) {
-    return [];
+  const lines = rawText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const first = stripCsvQuotes(lines[0] ?? '').toLowerCase();
+  const rows = CSV_HEADER_NAMES.has(first) ? lines.slice(1) : lines;
+  if (rows.length > MAX_IMPORT_ROWS) throw new Error('Alias import exceeds 2000 rows.');
+  if (lines.some(line => /[,;\t]/.test(line))) {
+    throw new Error('Alias import accepts one address column only.');
   }
-
-  const firstCells = lines[0].split(/[,;]/).map((cell) => stripCsvQuotes(cell));
-  const headerEmailColIndex = firstCells.findIndex((cell) =>
-    CSV_HEADER_NAMES.has(cell.toLowerCase()),
-  );
-
-  const candidates: string[] = [];
-
-  if (headerEmailColIndex >= 0) {
-    for (let i = 1; i < lines.length; i += 1) {
-      const cells = lines[i].split(/[,;]/).map((cell) => stripCsvQuotes(cell));
-      const value = cells[headerEmailColIndex] ?? '';
-      if (value.length > 0) {
-        candidates.push(value);
-      }
-    }
-    return candidates;
-  }
-
-  for (const line of lines) {
-    const cells = line.split(/[,;]/).map((cell) => stripCsvQuotes(cell));
-    for (const cell of cells) {
-      if (cell.length > 0) {
-        candidates.push(cell);
-      }
-    }
-  }
-
-  return candidates;
+  return rows.map(stripCsvQuotes);
 }
 
 function extractJsonEntryCandidate(entry: unknown): string | null {
@@ -273,6 +251,10 @@ function extractJsonEntryCandidate(entry: unknown): string | null {
   }
   if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
     const record = entry as Record<string, unknown>;
+    const keys = Object.keys(record);
+    if (keys.length !== 1 || !['email', 'alias', 'address'].includes(keys[0])) {
+      throw new Error('Alias import entries must contain one address field only.');
+    }
     if (typeof record.email === 'string') {
       return record.email.trim();
     }
@@ -290,6 +272,7 @@ export function parseAliasImport(
   rawText: string,
   format: ImportFormat,
 ): ParsedAliasImportResult {
+  if (!isWithinImportBudget(rawText)) throw new Error('Alias import exceeds 128 KiB.');
   const trimmed = rawText.trim();
   if (trimmed.length === 0) {
     return { validAliases: [], invalidCount: 0 };
@@ -327,6 +310,9 @@ export function parseAliasImport(
     entries = parsed;
   } else if (parsed !== null && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
+    if (Object.keys(obj).length !== 1 || (!Array.isArray(obj.aliases) && !Array.isArray(obj.emails))) {
+      throw new Error('Alias import requires an aliases or emails list with no other fields.');
+    }
     if (Array.isArray(obj.aliases)) {
       entries = obj.aliases;
     } else if (Array.isArray(obj.emails)) {
@@ -338,6 +324,7 @@ export function parseAliasImport(
     return { validAliases: [], invalidCount: 1 };
   }
 
+  if (entries.length > MAX_IMPORT_ROWS) throw new Error('Alias import exceeds 2000 rows.');
   for (const entry of entries) {
     const candidate = extractJsonEntryCandidate(entry);
     if (candidate !== null && isValidRfcEmail(candidate)) {
@@ -416,10 +403,10 @@ export function validateCreateOnboardingInput(
     if (typeof raw.rawImportText !== 'string') {
       return { ok: false, error: 'rawImportText must be a string.' };
     }
-    if (raw.rawImportText.length > 500_000) {
+    if (!isWithinImportBudget(raw.rawImportText)) {
       return {
         ok: false,
-        error: 'rawImportText exceeds maximum size of 500000 characters.',
+        error: 'Alias import exceeds 128 KiB.',
       };
     }
     rawImportText = raw.rawImportText;

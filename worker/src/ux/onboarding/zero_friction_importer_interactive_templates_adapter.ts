@@ -9,6 +9,7 @@ import type {
 import {
   isValidStageTransition,
   parseAliasImport,
+  validateCreateOnboardingInput,
 } from './zero_friction_importer_interactive_templates_schema.ts';
 
 export class OnboardingConflictError extends Error {
@@ -232,7 +233,7 @@ export class OnboardingImporterRepository {
   async createProgress(
     tenantId: string,
     actorId: string,
-    input: CreateOnboardingInput,
+    request: CreateOnboardingInput,
     idempotencyKey?: string,
   ): Promise<OnboardingProgressRecord> {
     const startedAtMs = Date.now();
@@ -242,6 +243,14 @@ export class OnboardingImporterRepository {
     if (!actorId || actorId.trim().length === 0) {
       throw new Error('actorId must be a non-empty string.');
     }
+
+    const validation = validateCreateOnboardingInput(request);
+    if (!validation.ok) throw new Error(validation.error);
+    const input = validation.value;
+    const parsed =
+      input.rawImportText !== undefined && input.rawImportText.trim().length > 0
+        ? parseAliasImport(input.rawImportText, input.importFormat ?? 'csv')
+        : { validAliases: [], invalidCount: 0 };
 
     const normalizedIdempotencyKey =
       idempotencyKey && idempotencyKey.trim().length > 0
@@ -259,6 +268,9 @@ export class OnboardingImporterRepository {
         .first<OnboardingProgressRow>();
 
       if (existingRow) {
+        if (existingRow.deleted_at !== null) {
+          throw new OnboardingConflictError('Idempotency key belongs to a deleted import.');
+        }
         const replayed = mapRowToRecord(existingRow);
         await this.appendUsageLedger(
           tenantId,
@@ -269,11 +281,6 @@ export class OnboardingImporterRepository {
         return replayed;
       }
     }
-
-    const parsed =
-      input.rawImportText !== undefined && input.rawImportText.trim().length > 0
-        ? parseAliasImport(input.rawImportText, input.importFormat ?? 'csv')
-        : { validAliases: [], invalidCount: 0 };
 
     const stage: OnboardingStage =
       parsed.validAliases.length > 0 ? 'import_parsed' : 'started';
