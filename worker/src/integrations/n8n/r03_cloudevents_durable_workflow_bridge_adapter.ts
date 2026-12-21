@@ -169,22 +169,26 @@ export class CloudEventsOutboxRepository {
     );
   }
 
-  private async appendUsageLedger(
+  private async mutateWithUsage(
+    mutation: D1PreparedStatement,
     tenantId: string,
     eventId: string,
     action: string,
     latencyMs: number,
     createdAt: string,
-  ): Promise<void> {
-    const ledgerId = crypto.randomUUID();
-    await this.db
-      .prepare(
-        `INSERT INTO f13_cloudevents_usage_ledger (
-          id, tenant_id, event_id, action, latency_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(ledgerId, tenantId, eventId, action, latencyMs, createdAt)
-      .run();
+  ): Promise<number> {
+    const ledger = this.db.prepare(
+      `INSERT INTO f13_cloudevents_usage_ledger
+       (id, tenant_id, event_id, action, latency_ms, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+    ).bind(crypto.randomUUID(), tenantId, eventId, action, latencyMs, createdAt);
+    const results = await this.db.batch([mutation, ledger]);
+    const changed = results[0]?.meta?.changes;
+    if (results.length !== 2 || results.some(result => !result.success) ||
+        (changed !== 0 && changed !== 1) || changed !== results[1]?.meta?.changes) {
+      throw new Error("Outbox persistence did not confirm the write and ledger.");
+    }
+    return changed;
   }
 
   public async enqueueEvent(
@@ -201,7 +205,9 @@ export class CloudEventsOutboxRepository {
         ? idempotencyKey.trim()
         : null;
 
-    if (normalizedIdempotencyKey !== null) {
+    const maxAttempts = input.maxAttempts ?? 5;
+    const readReplay = async (): Promise<EnqueueCloudEventResult | null> => {
+      if (normalizedIdempotencyKey === null) return null;
       const existingRow = await this.db
         .prepare(
           `SELECT
@@ -210,33 +216,27 @@ export class CloudEventsOutboxRepository {
             max_attempts, next_attempt_at, audit_checksum, webhook_signature_hmac,
             version, created_at, updated_at, deleted_at
           FROM f13_cloudevents_outbox
-          WHERE tenant_id = ? AND idempotency_key = ? AND deleted_at IS NULL
+          WHERE tenant_id = ? AND idempotency_key = ?
           LIMIT 1`,
         )
         .bind(safeTenantId, normalizedIdempotencyKey)
         .first<CloudEventOutboxRow>();
 
-      if (existingRow !== null) {
-        const latencyMs = Math.max(0, Date.now() - startedAt);
-        const nowIso = new Date().toISOString();
-        await this.appendUsageLedger(
-          safeTenantId,
-          existingRow.id,
-          `enqueue_replay:${safeActorId}`,
-          latencyMs,
-          nowIso,
-        );
-        return {
-          record: mapRowToRecord(existingRow),
-          replayed: true,
-          latencyMs,
-        };
+      if (!existingRow) return null;
+      const record = mapRowToRecord(existingRow);
+      if (existingRow.deleted_at !== null || existingRow.event_type !== input.eventType ||
+          existingRow.event_source !== input.eventSource || existingRow.subject !== input.subject ||
+          existingRow.target_webhook_url !== input.targetWebhookUrl || existingRow.max_attempts !== maxAttempts ||
+          canonicalJsonStringify(record.payload) !== canonicalJsonStringify(input.payload)) {
+        throw new CloudEventsConflictError("Idempotency key is already used by a different or deleted event.");
       }
-    }
+      return { record, replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
+    };
+    const replay = await readReplay();
+    if (replay) return replay;
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
-    const maxAttempts = input.maxAttempts ?? 5;
     const envelope: CloudEventEnvelope = {
       specversion: CLOUDEVENTS_SPEC_VERSION,
       id,
@@ -275,7 +275,7 @@ export class CloudEventsOutboxRepository {
       deleted_at: null,
     };
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f13_cloudevents_outbox (
           id, tenant_id, idempotency_key, event_type, event_source, subject,
@@ -303,17 +303,19 @@ export class CloudEventsOutboxRepository {
         row.created_at,
         row.updated_at,
         row.deleted_at,
-      )
-      .run();
+      );
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendUsageLedger(
-      safeTenantId,
-      id,
-      `enqueue:${safeActorId}`,
-      latencyMs,
-      nowIso,
-    );
+    try {
+      if (await this.mutateWithUsage(insert, safeTenantId, id, `enqueue:${safeActorId}`, latencyMs, nowIso) !== 1) {
+        throw new Error("Outbox event was not stored.");
+      }
+    } catch (error) {
+      // A competing transaction may have committed the same key.
+      const winner = await readReplay();
+      if (winner) return winner;
+      throw error;
+    }
 
     return {
       record: mapRowToRecord(row),
@@ -440,7 +442,7 @@ export class CloudEventsOutboxRepository {
     const nowIso = new Date().toISOString();
     const nextAttemptAt = input.nextAttemptAt ?? existing.nextAttemptAt;
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f13_cloudevents_outbox
         SET delivery_state = ?,
@@ -462,14 +464,7 @@ export class CloudEventsOutboxRepository {
         safeTenantId,
         safeId,
         input.expectedVersion,
-      )
-      .run();
-
-    if (updateResult.meta.changes === 0) {
-      throw new CloudEventsConflictError(
-        `Concurrent modification detected for '${safeId}' at version ${input.expectedVersion}.`,
       );
-    }
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
     const ledgerAction =
@@ -477,13 +472,11 @@ export class CloudEventsOutboxRepository {
         ? `dead_letter:${safeActorId}`
         : `update_${nextDeliveryState}:${safeActorId}`;
 
-    await this.appendUsageLedger(
-      safeTenantId,
-      safeId,
-      ledgerAction,
-      latencyMs,
-      nowIso,
-    );
+    if (await this.mutateWithUsage(update, safeTenantId, safeId, ledgerAction, latencyMs, nowIso) === 0) {
+      throw new CloudEventsConflictError(
+        `Concurrent modification detected for '${safeId}' at version ${input.expectedVersion}.`,
+      );
+    }
 
     return {
       ...existing,
@@ -506,29 +499,18 @@ export class CloudEventsOutboxRepository {
     const safeId = requireNonEmptyIdentifier(id, "id");
     const nowIso = new Date().toISOString();
 
-    const deleteResult = await this.db
+    const remove = this.db
       .prepare(
         `UPDATE f13_cloudevents_outbox
         SET deleted_at = ?, updated_at = ?
         WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`,
       )
-      .bind(nowIso, nowIso, safeTenantId, safeId)
-      .run();
-
-    if (deleteResult.meta.changes === 0) {
-      throw new CloudEventsNotFoundError(
-        `CloudEvent outbox record '${safeId}' was not found.`,
-      );
-    }
+      .bind(nowIso, nowIso, safeTenantId, safeId);
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    await this.appendUsageLedger(
-      safeTenantId,
-      safeId,
-      `soft_delete:${safeActorId}`,
-      latencyMs,
-      nowIso,
-    );
+    if (await this.mutateWithUsage(remove, safeTenantId, safeId, `soft_delete:${safeActorId}`, latencyMs, nowIso) === 0) {
+      throw new CloudEventsNotFoundError(`CloudEvent outbox record '${safeId}' was not found.`);
+    }
 
     return {
       deleted: true,

@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -11,212 +13,37 @@ import {
 } from "./r03_cloudevents_durable_workflow_bridge_adapter.ts";
 
 function createInMemoryD1() {
-  const outbox = new Map();
-  const ledger = [];
-
-  function cloneRow(row) {
-    return row ? { ...row } : null;
-  }
-
-  function executeStatement(sql, params) {
-    const normalized = sql.replace(/\s+/g, " ").trim();
-
-    if (normalized.startsWith("INSERT INTO f13_cloudevents_outbox")) {
-      const [
-        id,
-        tenant_id,
-        idempotency_key,
-        event_type,
-        event_source,
-        subject,
-        target_webhook_url,
-        payload_json,
-        delivery_state,
-        attempt_count,
-        max_attempts,
-        next_attempt_at,
-        audit_checksum,
-        webhook_signature_hmac,
-        version,
-        created_at,
-        updated_at,
-        deleted_at,
-      ] = params;
-      outbox.set(id, {
-        id,
-        tenant_id,
-        idempotency_key,
-        event_type,
-        event_source,
-        subject,
-        target_webhook_url,
-        payload_json,
-        delivery_state,
-        attempt_count,
-        max_attempts,
-        next_attempt_at,
-        audit_checksum,
-        webhook_signature_hmac,
-        version,
-        created_at,
-        updated_at,
-        deleted_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (normalized.startsWith("INSERT INTO f13_cloudevents_usage_ledger")) {
-      const [id, tenant_id, event_id, action, latency_ms, created_at] = params;
-      ledger.push({
-        id,
-        tenant_id,
-        event_id,
-        action,
-        latency_ms,
-        created_at,
-      });
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (
-      normalized.includes("FROM f13_cloudevents_outbox") &&
-      normalized.includes("WHERE tenant_id = ? AND idempotency_key = ?")
-    ) {
-      const [tenantId, idempotencyKey] = params;
-      const found = Array.from(outbox.values()).find(
-        (row) =>
-          row.tenant_id === tenantId &&
-          row.idempotency_key === idempotencyKey &&
-          row.deleted_at === null,
-      );
-      return { results: found ? [cloneRow(found)] : [], meta: { changes: 0 } };
-    }
-
-    if (
-      normalized.includes("FROM f13_cloudevents_outbox") &&
-      normalized.includes("WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL")
-    ) {
-      const [tenantId, id] = params;
-      const row = outbox.get(id);
-      const found =
-        row && row.tenant_id === tenantId && row.deleted_at === null
-          ? cloneRow(row)
-          : null;
-      return { results: found ? [found] : [], meta: { changes: 0 } };
-    }
-
-    if (
-      normalized.includes("FROM f13_cloudevents_outbox") &&
-      normalized.includes("delivery_state = 'pending'") &&
-      normalized.includes("next_attempt_at <= ?")
-    ) {
-      const [tenantId, nowIso, limit] = params;
-      const rows = Array.from(outbox.values())
-        .filter(
-          (row) =>
-            row.tenant_id === tenantId &&
-            row.deleted_at === null &&
-            row.delivery_state === "pending" &&
-            row.next_attempt_at <= nowIso,
-        )
-        .sort((a, b) => {
-          const nextCmp = a.next_attempt_at.localeCompare(b.next_attempt_at);
-          return nextCmp !== 0
-            ? nextCmp
-            : a.created_at.localeCompare(b.created_at);
-        })
-        .slice(0, limit)
-        .map((row) => cloneRow(row));
-      return { results: rows, meta: { changes: 0 } };
-    }
-
-    if (
-      normalized.includes("FROM f13_cloudevents_outbox") &&
-      normalized.includes("ORDER BY created_at DESC")
-    ) {
-      const [tenantId, limit] = params;
-      const rows = Array.from(outbox.values())
-        .filter(
-          (row) => row.tenant_id === tenantId && row.deleted_at === null,
-        )
-        .sort((a, b) => b.created_at.localeCompare(a.created_at))
-        .slice(0, limit)
-        .map((row) => cloneRow(row));
-      return { results: rows, meta: { changes: 0 } };
-    }
-
-    if (
-      normalized.startsWith("UPDATE f13_cloudevents_outbox SET delivery_state = ?")
-    ) {
-      const [
-        deliveryState,
-        attemptCount,
-        nextAttemptAt,
-        nextVersion,
-        updatedAt,
-        tenantId,
-        id,
-        expectedVersion,
-      ] = params;
-      const row = outbox.get(id);
-      if (
-        !row ||
-        row.tenant_id !== tenantId ||
-        row.version !== expectedVersion ||
-        row.deleted_at !== null
-      ) {
-        return { results: [], meta: { changes: 0 } };
-      }
-      row.delivery_state = deliveryState;
-      row.attempt_count = attemptCount;
-      row.next_attempt_at = nextAttemptAt;
-      row.version = nextVersion;
-      row.updated_at = updatedAt;
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    if (
-      normalized.startsWith("UPDATE f13_cloudevents_outbox SET deleted_at = ?")
-    ) {
-      const [deletedAt, updatedAt, tenantId, id] = params;
-      const row = outbox.get(id);
-      if (!row || row.tenant_id !== tenantId || row.deleted_at !== null) {
-        return { results: [], meta: { changes: 0 } };
-      }
-      row.deleted_at = deletedAt;
-      row.updated_at = updatedAt;
-      return { results: [], meta: { changes: 1 } };
-    }
-
-    throw new Error(`Unsupported mock SQL: ${normalized}`);
-  }
-
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL(
+    "../../../../db/migrations/r25-f13_r03_cloudevents_durable_workflow_bridge.sql", import.meta.url,
+  ), "utf8"));
   const db = {
     prepare(sql) {
-      let boundParams = [];
-      const stmt = {
-        bind(...params) {
-          boundParams = params;
-          return stmt;
-        },
-        async first() {
-          const res = executeStatement(sql, boundParams);
-          return res.results.length > 0 ? res.results[0] : null;
-        },
-        async all() {
-          const res = executeStatement(sql, boundParams);
-          return { success: true, results: res.results, meta: res.meta };
-        },
-        async run() {
-          const res = executeStatement(sql, boundParams);
-          return { success: true, results: res.results, meta: res.meta };
-        },
-      };
-      return stmt;
+      const statement = sqlite.prepare(sql);
+      return { bind: (...args) => ({
+        first: async () => statement.get(...args) ?? null,
+        all: async () => ({ success: true, results: statement.all(...args) }),
+        run: async () => ({ success: true, meta: statement.run(...args) }),
+        runSync: () => ({ success: true, meta: statement.run(...args) }),
+      }) };
+    },
+    async batch(statements) {
+      sqlite.exec("BEGIN");
+      try {
+        const result = statements.map(statement => statement.runSync());
+        sqlite.exec("COMMIT");
+        return result;
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
     },
   };
-
-  return { db, outbox, ledger };
+  return {
+    db, sqlite,
+    outboxSize: () => sqlite.prepare("SELECT COUNT(*) AS count FROM f13_cloudevents_outbox").get().count,
+    ledger: () => sqlite.prepare("SELECT * FROM f13_cloudevents_usage_ledger ORDER BY rowid").all(),
+  };
 }
 
 describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
@@ -311,7 +138,7 @@ describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
     assert.equal(record.auditChecksum, expectedChecksum);
     assert.equal(record.webhookSignatureHmac, expectedHmac);
     assert.equal(record.webhookSignatureHmac.length, 64);
-    assert.equal(ledger.length, 1);
+    assert.equal(ledger().length, 1);
   });
 
   it("polls only eligible pending outbox events", async () => {
@@ -403,7 +230,7 @@ describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
   });
 
   it("replays existing event on duplicate idempotencyKey without creating duplicates", async () => {
-    const { db, outbox } = createInMemoryD1();
+    const { db, outboxSize } = createInMemoryD1();
     const repo = new CloudEventsOutboxRepository(db, SIGNING_SECRET);
 
     const validated = validateEnqueueCloudEventInput({
@@ -436,7 +263,7 @@ describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
       second.record.webhookSignatureHmac,
       first.record.webhookSignatureHmac,
     );
-    assert.equal(outbox.size, 1);
+    assert.equal(outboxSize(), 1);
   });
 
   it("enforces optimistic locking with CloudEventsConflictError (409) and throws CloudEventsNotFoundError (404)", async () => {
@@ -522,10 +349,10 @@ describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
     const listed = await repo.listEvents("tenant-del");
     assert.equal(listed.length, 0);
 
-    assert.equal(ledger.length, 2);
-    assert.equal(ledger[0].event_id, record.id);
-    assert.equal(ledger[1].event_id, record.id);
-    assert.ok(ledger[1].action.startsWith("soft_delete:"));
+    assert.equal(ledger().length, 2);
+    assert.equal(ledger()[0].event_id, record.id);
+    assert.equal(ledger()[1].event_id, record.id);
+    assert.ok(ledger()[1].action.startsWith("soft_delete:"));
   });
 
   it("enforces strict tenant isolation across reads, polling, updates, deletes, and idempotency", async () => {
@@ -576,4 +403,40 @@ describe("R25-F13 CloudEvents & Durable Workflow Bridge (Layer 2)", () => {
     assert.equal(beta.replayed, false);
     assert.notEqual(beta.record.id, alpha.record.id);
   });
+});
+
+it("rolls back when ledger persistence fails and replays concurrent enqueues once", async () => {
+  const { db, sqlite, outboxSize, ledger } = createInMemoryD1();
+  const repo = new CloudEventsOutboxRepository(db, "synthetic-signing-secret");
+  const input = {
+    eventType: "test.fixture",
+    eventSource: "/test",
+    subject: "synthetic",
+    targetWebhookUrl: "https://example.invalid/unused",
+    payload: { fixture: true },
+  };
+  sqlite.exec(`CREATE TRIGGER fail_meter BEFORE INSERT ON f13_cloudevents_usage_ledger
+    BEGIN SELECT RAISE(ABORT, 'synthetic ledger unavailable'); END;`);
+  await assert.rejects(() => repo.enqueueEvent("tenant-a", "actor-a", input, "fixture-key"));
+  assert.equal(outboxSize(), 0);
+  assert.equal(ledger().length, 0);
+  sqlite.exec("DROP TRIGGER fail_meter");
+  const results = await Promise.all(Array.from({ length: 4 }, () =>
+    repo.enqueueEvent("tenant-a", "actor-a", input, "fixture-key")));
+  assert.equal(results.filter(result => !result.replayed).length, 1);
+  assert.equal(new Set(results.map(result => result.record.id)).size, 1);
+  assert.equal(outboxSize(), 1);
+  assert.equal(ledger().length, 1);
+  await assert.rejects(
+    () => repo.enqueueEvent("tenant-a", "actor-a", { ...input, subject: "another fixture" }, "fixture-key"),
+    CloudEventsConflictError,
+  );
+  const id = results[0].record.id;
+  sqlite.exec(`CREATE TRIGGER fail_meter BEFORE INSERT ON f13_cloudevents_usage_ledger
+    BEGIN SELECT RAISE(ABORT, 'synthetic ledger unavailable'); END;`);
+  await assert.rejects(() => repo.deleteEvent("tenant-a", "actor-a", id));
+  assert.notEqual(await repo.getEvent("tenant-a", id), null);
+  sqlite.exec("DROP TRIGGER fail_meter");
+  await repo.deleteEvent("tenant-a", "actor-a", id);
+  await assert.rejects(() => repo.enqueueEvent("tenant-a", "actor-a", input, "fixture-key"), CloudEventsConflictError);
 });
