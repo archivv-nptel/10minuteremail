@@ -217,6 +217,51 @@ describe('R25-F01 Multi-Domain Inbound/Outbound Router — Positive Flows', () =
     assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f01_route_rules WHERE tenant_id = ?').bind('tenant-good').first('count'), 2);
   });
 
+  it('rolls back failed rule replacement and failed parent deletion', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f01-multi-domain-router.sql', import.meta.url), 'utf8'));
+    const makeRepo = () => new MultiDomainRouterRepository({ db, checkpointSigningKey: TEST_CHECKPOINT_SECRET });
+    const tenant = 'tenant-atomic';
+    const repo = makeRepo();
+    const created = await repo.createRoute(tenant, {
+      domain: 'example.test', direction: 'inbound', targetPool: 'pool-a',
+      idempotencyKey: 'test-atomic', status: 'active', dagRules: VALID_DAG,
+    });
+    const id = created.route.id;
+    const version = () => db.prepare('SELECT version FROM prod_r25_f01_domain_routes WHERE id = ?').bind(id).first('version');
+    const ruleCount = () => db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f01_route_rules WHERE route_id = ?').bind(id).first('count');
+    const original = await ruleCount();
+    assert.ok(original > 0);
+    db.exec("CREATE TRIGGER reject_rule BEFORE INSERT ON prod_r25_f01_route_rules BEGIN SELECT RAISE(ABORT, 'rule rejected'); END;");
+    await makeRepo().updateRoute(tenant, id, { expectedVersion: 1, dagRules: VALID_DAG }).catch(() => {});
+    assert.equal(await version(), 1);
+    assert.equal(await ruleCount(), original);
+    db.exec('DROP TRIGGER reject_rule');
+    await makeRepo().updateRoute(tenant, id, { expectedVersion: 1, dagRules: VALID_DAG });
+    assert.equal(await version(), 2);
+    assert.equal(await ruleCount(), original);
+    // Simulate another writer winning after the SELECT but before the batch.
+    const batch = db.batch.bind(db);
+    db.batch = async (statements) => {
+      await db.prepare('UPDATE prod_r25_f01_domain_routes SET version = 3 WHERE id = ?').bind(id).run();
+      await db.prepare("UPDATE prod_r25_f01_route_rules SET condition_expr = 'winner' WHERE route_id = ?").bind(id).run();
+      return batch(statements);
+    };
+    await assert.rejects(makeRepo().updateRoute(tenant, id, { expectedVersion: 2, dagRules: VALID_DAG }), /Optimistic lock conflict/);
+    db.batch = batch;
+    assert.equal(await ruleCount(), original);
+    assert.equal(await db.prepare('SELECT condition_expr FROM prod_r25_f01_route_rules WHERE route_id = ?').bind(id).first('condition_expr'), 'winner');
+    db.exec("CREATE TRIGGER reject_delete BEFORE DELETE ON prod_r25_f01_domain_routes BEGIN SELECT RAISE(ABORT, 'delete rejected'); END;");
+    await makeRepo().deleteRoute(tenant, id).catch(() => {});
+    assert.equal(await version(), 3);
+    assert.equal(await ruleCount(), original);
+    db.exec('DROP TRIGGER reject_delete');
+    const deleted = await makeRepo().deleteRoute(tenant, id);
+    assert.equal(deleted.usage.totalDispatches, 1);
+    assert.equal(await version(), null);
+    assert.equal(await ruleCount(), 0);
+  });
+
   it('validates acyclic DAG with Kahn topological sort', () => {
     const res = validateDagAcyclic(VALID_DAG.nodes, VALID_DAG.edges);
     assert.equal(res.ok, true);

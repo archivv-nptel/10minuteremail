@@ -719,7 +719,8 @@ export class MultiDomainRouterRepository {
           this.checkpointSigningKey,
         );
 
-        const updateRes = await this.db
+        const db = this.db;
+        const updateStatement = db
           .prepare(
             'UPDATE prod_r25_f01_domain_routes SET domain = ?, direction = ?, target_pool = ?, dag_rules_json = ?, status = ?, version = ?, audit_checksum = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND version = ?',
           )
@@ -735,45 +736,30 @@ export class MultiDomainRouterRepository {
             tenantId,
             routeId,
             input.expectedVersion,
-          )
-          .run();
+          );
 
-        if ((updateRes.meta?.changes ?? 0) === 0) {
+        // Replace children only if the parent still has the expected version.
+        // Apply the parent update last so every statement uses the same guard.
+        const statements: D1PreparedStatement[] = [];
+        if (input.dagRules) {
+          const versionGuard =
+            'EXISTS (SELECT 1 FROM prod_r25_f01_domain_routes WHERE tenant_id = ? AND id = ? AND version = ?)';
+          statements.push(db.prepare(
+            `DELETE FROM prod_r25_f01_route_rules WHERE tenant_id = ? AND route_id = ? AND ${versionGuard}`,
+          ).bind(tenantId, routeId, tenantId, routeId, input.expectedVersion));
+          for (const rule of this.buildChildRules(tenantId, routeId, nextDagRules, nowIso)) {
+            statements.push(db.prepare(
+              `INSERT INTO prod_r25_f01_route_rules (id, tenant_id, route_id, from_node_id, to_node_id, condition_expr, priority, created_at)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${versionGuard}`,
+            ).bind(rule.id, rule.tenantId, rule.routeId, rule.fromNodeId, rule.toNodeId,
+              rule.conditionExpr, rule.priority, rule.createdAt, tenantId, routeId, input.expectedVersion));
+          }
+        }
+        const results = await db.batch([...statements, updateStatement]);
+        if ((results.at(-1)?.meta?.changes ?? 0) === 0) {
           throw new ConflictError(
             `Optimistic lock conflict while updating route "${routeId}".`,
           );
-        }
-
-        if (input.dagRules) {
-          await this.db
-            .prepare(
-              'DELETE FROM prod_r25_f01_route_rules WHERE tenant_id = ? AND route_id = ?',
-            )
-            .bind(tenantId, routeId)
-            .run();
-          const childRules = this.buildChildRules(
-            tenantId,
-            routeId,
-            nextDagRules,
-            nowIso,
-          );
-          for (const rule of childRules) {
-            await this.db
-              .prepare(
-                'INSERT INTO prod_r25_f01_route_rules (id, tenant_id, route_id, from_node_id, to_node_id, condition_expr, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-              )
-              .bind(
-                rule.id,
-                rule.tenantId,
-                rule.routeId,
-                rule.fromNodeId,
-                rule.toNodeId,
-                rule.conditionExpr,
-                rule.priority,
-                rule.createdAt,
-              )
-              .run();
-          }
         }
 
         return {
@@ -893,20 +879,18 @@ export class MultiDomainRouterRepository {
           throw new NotFoundError(`Route "${routeId}" not found for tenant.`);
         }
 
-        // Cascading delete of child rule entries + parent route; usage is NEVER decremented
-        await this.db
-          .prepare(
+        // Commit the two deletions together; usage remains immutable.
+        const [, deleted] = await this.db.batch([
+          this.db.prepare(
             'DELETE FROM prod_r25_f01_route_rules WHERE tenant_id = ? AND route_id = ?',
-          )
-          .bind(tenantId, routeId)
-          .run();
-
-        await this.db
-          .prepare(
+          ).bind(tenantId, routeId),
+          this.db.prepare(
             'DELETE FROM prod_r25_f01_domain_routes WHERE tenant_id = ? AND id = ?',
-          )
-          .bind(tenantId, routeId)
-          .run();
+          ).bind(tenantId, routeId),
+        ]);
+        if ((deleted?.meta?.changes ?? 0) === 0) {
+          throw new NotFoundError(`Route "${routeId}" not found for tenant.`);
+        }
 
         this.deletedRouteKeys.add(compKey);
         this.routesByCompositeKey.delete(compKey);
