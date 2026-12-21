@@ -28,7 +28,7 @@ background-job queue.
 
 Optional Rust header parsing uses a private Worker service binding, not a public
 HTTP service. Build the fork with `wasm-pack build --out-dir web --target web
---release --locked` inside `mail-parser-wasm/`; the adjacent
+--release --no-opt --locked` inside `mail-parser-wasm/`; the adjacent
 `worker/wrangler.header-summary.toml` is the sidecar config. Bind its service
 as `R25_F02_MIME_WASM` on the main Worker configuration and set
 `REQUIRE_R25_F02_MIME_WASM=true` to require it. A configured but unavailable
