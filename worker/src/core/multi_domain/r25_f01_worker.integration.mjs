@@ -83,4 +83,27 @@ test('bundled Worker gates router registration, auth and durable reads', async (
   await deliver('missing@owned.test');
   assert.deepEqual(rejects, ['Unknown address']);
   assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM raw_mails').first('count'), 1);
+
+  const streamPath = `${R25_F01_ROUTE_BASE}/stream`;
+  assert.equal((await send(streamPath, env)).status, 401);
+  assert.equal((await send(streamPath + '?tenantId=foreign', env, token)).status, 403);
+  const stream = await send(streamPath, env, token);
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get('content-type'), /text\/event-stream/);
+  assert.equal(stream.headers.get('cache-control'), 'no-store');
+  const reader = stream.body.getReader();
+  const decoder = new TextDecoder();
+  const initial = decoder.decode((await reader.read()).value);
+  assert.match(initial, /event: progress/);
+  assert.match(initial, /"records":1/);
+  await db.prepare('UPDATE prod_r25_f01_domain_routes SET version = 2 WHERE id = ?').bind('in').run();
+  let observed = '';
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    observed += decoder.decode(chunk.value, { stream: true });
+  }
+  assert.match(observed, /"revisions":2/);
+  assert.match(observed, /event: done/);
+  assert.doesNotMatch(observed, /fixture@example|rawMime|target_pool/);
 });

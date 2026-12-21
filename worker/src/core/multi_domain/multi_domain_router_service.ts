@@ -3,6 +3,7 @@
  * Feature R25-F01: Multi-Domain Inbound/Outbound Router
  */
 import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
 import type { Context } from 'hono';
 import {
   requireAuthenticatedPrincipal,
@@ -72,6 +73,52 @@ export function createMultiDomainRouterApp(
     new MultiDomainRouterRepository({
       checkpointSigningKey: options.checkpointSigningKey,
     });
+
+  app.get(`${R25_F01_ROUTE_BASE}/stream`, async (c) => {
+    const auth = await requireAuthenticatedPrincipal(c, {
+      requiredRole: 'viewer', requestedTenantId: c.req.query('tenantId'), config: options.authConfig,
+    });
+    if (!auth.ok) return auth.response;
+    const db = ((c.env ?? {}) as WorkerBindings).DB;
+    const unavailable = () => c.json({ ok: false, error: {
+      code: 'ROUTE_STORAGE_UNAVAILABLE', message: 'Progress storage is unavailable.',
+    } }, 503);
+    if (!db) return unavailable();
+
+    // Aggregate metadata only; never stream mail bodies, route rules, or job identifiers.
+    const read = () => db.prepare(
+      `SELECT COUNT(*) AS records, COALESCE(SUM(version), 0) AS revisions,
+              MAX(updated_at) AS lastUpdatedAt
+         FROM prod_r25_f01_domain_routes WHERE tenant_id = ?`,
+    ).bind(auth.principal.tenantId).first<{
+      records: number; revisions: number; lastUpdatedAt: string | null;
+    }>();
+    const first = await read().catch(() => null);
+    if (!first) return unavailable();
+
+    const response = streamSSE(c, async (stream) => {
+      let snapshot = JSON.stringify({ featureId: R25_F01_FEATURE_ID, ...first });
+      await stream.writeSSE({ event: 'progress', data: snapshot });
+      // Bound DB work and stream lifetime; clients can reconnect explicitly.
+      for (let sample = 0; sample < 3 && !stream.aborted; sample += 1) {
+        await stream.sleep(350);
+        if (stream.aborted) return;
+        const result = await read().catch(() => null);
+        if (!result) {
+          await stream.writeSSE({ event: 'error', data: JSON.stringify({ code: 'ROUTE_STORAGE_UNAVAILABLE' }) });
+          return;
+        }
+        const next = JSON.stringify({ featureId: R25_F01_FEATURE_ID, ...result });
+        if (next !== snapshot) {
+          await stream.writeSSE({ event: 'progress', data: next });
+          snapshot = next;
+        }
+      }
+      if (!stream.aborted) await stream.writeSSE({ event: 'done', data: JSON.stringify({ done: true }) });
+    });
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  });
 
   // GET /health (viewer) — per-tenant health & server-measured latency
   app.get(`${R25_F01_ROUTE_BASE}/health`, async (c) => {

@@ -34,3 +34,9 @@ For the local HTTP integration test, create a local Wrangler config from
 the absolute path of the output `worker.js`; run
 `node --test --experimental-strip-types src/core/multi_domain/r25_f01_worker.integration.mjs`.
 The test uses SQLite and does not open an SMTP connection or deploy the Worker.
+
+The feature API also supports a short `GET /stream` watch for authenticated
+viewers. It sends tenant-scoped aggregate progress, another progress event
+if persisted counts or revisions change, and then a done event. It does not
+send record identifiers, mail content, or routing rules. It is not a durable
+background-job queue.
