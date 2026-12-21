@@ -38,7 +38,51 @@ const SAMPLE_MULTIPART_MIME = [
   '--bnd_r25_f02--',
 ].join('\r\n');
 
+function withSqliteBatch(db) {
+  return Object.assign(db, {
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  });
+}
+
 describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)', () => {
+  it('rolls back durable MIME job creation when a part write fails', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+    db.exec(`CREATE TRIGGER reject_bad_part BEFORE INSERT ON prod_r25_f02_mime_parts
+      WHEN NEW.tenant_id = 'tenant-bad' AND NEW.part_index = 1 BEGIN SELECT RAISE(ABORT, 'part rejected'); END;`);
+    const repo = new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
+    const app = createMimeSmimeParserApp({ repository: repo, authConfig: { signingSecret: AUTH_SECRET } });
+    const create = async (tenantId) => {
+      const token = await signProdAuthToken({ actorId: 'editor', tenantId, roles: ['editor'] }, AUTH_SECRET);
+      return app.request(`${R25_F02_ROUTE_BASE}/parse`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ idempotencyKey: 'atomic-mime-job', rawMime: SAMPLE_MULTIPART_MIME }),
+      });
+    };
+    const bad = await create('tenant-bad');
+    assert.equal(bad.status, 201);
+    assert.equal(repo.isTenantDegraded('tenant-bad'), true);
+    for (const table of ['prod_r25_f02_mime_jobs', 'prod_r25_f02_mime_parts']) {
+      assert.equal(await db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE tenant_id = ?`).bind('tenant-bad').first('count'), 0);
+    }
+    const good = await create('tenant-good');
+    assert.equal(good.status, 201);
+    assert.equal(repo.isTenantDegraded('tenant-good'), false);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS count FROM prod_r25_f02_mime_parts WHERE tenant_id = ?').bind('tenant-good').first('count'), 2);
+  });
+
   it('reports healthy D1 only when the tenant storage query succeeds', async () => {
     const db = createSqliteD1Database();
     const repo = new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });

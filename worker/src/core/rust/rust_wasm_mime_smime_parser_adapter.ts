@@ -336,7 +336,7 @@ export class MimeSmimeParserRepository {
   ): Promise<void> {
     if (!this.db || this.degradedTenants.has(tenantId)) return;
     try {
-      await this.db
+      const jobStatement = this.db
         .prepare(
           `INSERT INTO prod_r25_f02_mime_jobs
            (id, tenant_id, idempotency_key, subject, sender, part_count, attachment_count,
@@ -368,12 +368,12 @@ export class MimeSmimeParserRepository {
           job.auditChecksum,
           job.createdAt,
           job.updatedAt,
-        )
-        .run();
+        );
 
-      if (insertParts && job.parts.length > 0) {
+      const partStatements = [];
+      if (insertParts) {
         for (const part of job.parts) {
-          await this.db
+          partStatements.push(this.db
             .prepare(
               `INSERT INTO prod_r25_f02_mime_parts
                (job_id, tenant_id, part_index, content_type, filename, byte_size, sha256_hex)
@@ -388,10 +388,10 @@ export class MimeSmimeParserRepository {
               part.filename,
               part.byteSize,
               part.sha256Hex,
-            )
-            .run();
+            ));
         }
       }
+      await this.db.batch([jobStatement, ...partStatements]);
     } catch {
       // Isolate degraded fallback strictly to the failing tenant
       this.degradedTenants.add(tenantId);
