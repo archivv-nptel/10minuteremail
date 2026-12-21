@@ -127,7 +127,7 @@ describe('R25-F15: Automated Contract, Load & Regression CI Suite', () => {
 
   it('persists snapshots to D1, replays idempotency, enforces 409 lock, tenant isolation & immutable ledger', async () => {
     const db = createF15MockD1();
-    const repo = new CiQualitySuiteRepository(db, 'test-f15-secret');
+    const repo = new CiQualitySuiteRepository(db, 'independent-fixture-signing-secret-32-min');
     const valid = validateCreateCiSnapshotInput({
       suiteName: 'batch-3-gate',
       gitSha: 'abcdef123456',
@@ -167,4 +167,74 @@ describe('R25-F15: Automated Contract, Load & Regression CI Suite', () => {
     );
     assert.equal(db.ledger.length, 3);
   });
+});
+
+const fixtureEvidence = {
+  suiteName: 'synthetic-fixture', gitSha: 'abcdef1',
+  baselineSchema: [{name: 'id', type: 'string', required: true}],
+  candidateSchema: [{name: 'id', type: 'string', required: true}],
+  idorFuzzCases: [{caseId: 'case-a', callerTenantId: 'team-a', targetTenantId: 'team-b', observedStatus: 403}],
+  latencySamplesMs: [5, 25, 30],
+  latencyBudgetMs: 100,
+};
+
+it('requires explicit and unambiguous evidence, including a cross-tenant check', async () => {
+  assert.equal(validateCreateCiSnapshotInput(fixtureEvidence).ok, true);
+  for (const overrides of [
+    { latencySamplesMs: undefined },
+    { latencyBudgetMs: undefined },
+    { candidateSchema: undefined },
+    { idorFuzzCases: [] },
+    { idorFuzzCases: [{ ...fixtureEvidence.idorFuzzCases[0], targetTenantId: 'team-a' }] },
+    { idorFuzzCases: [{ ...fixtureEvidence.idorFuzzCases[0], observedStatus: 403.2 }] },
+    { candidateSchema: [...fixtureEvidence.candidateSchema, ...fixtureEvidence.candidateSchema] },
+  ]) {
+    const incomplete = { ...fixtureEvidence, ...overrides };
+    assert.equal(validateCreateCiSnapshotInput(incomplete).ok, false);
+    assert.throws(() => evaluateCiQualityGate(incomplete), /evidence/i);
+  }
+  const repo = new CiQualitySuiteRepository(createF15MockD1(), 'independent-test-signing-secret-minimum');
+  await repo.createSnapshot('tenant-a', 'ci', fixtureEvidence, 'same-key');
+  await assert.rejects(() => repo.createSnapshot('tenant-a', 'ci', { ...fixtureEvidence, latencySamplesMs: [] }, 'same-key'), /evidence/i);
+});
+
+it('fails the gate on inconclusive isolation evidence and compares an unrounded P95', () => {
+  const serverError = evaluateCiQualityGate({
+    ...fixtureEvidence,
+    idorFuzzCases: [{ ...fixtureEvidence.idorFuzzCases[0], observedStatus: 503 }],
+  });
+  assert.equal(serverError.gateVerdict, 'failed');
+  assert.equal(serverError.idorFuzzFailures, 1);
+  const over = evaluateCiQualityGate({ ...fixtureEvidence, latencySamplesMs: [100.004] });
+  assert.equal(over.gateVerdict, 'failed');
+  assert.equal(over.p95LatencyMs, 100.004);
+});
+
+it('rejects absent, malformed, or short signing configuration', () => {
+  for (const secret of [undefined, '', ' ', 'short-key', ' independent-test-signing-secret-minimum']) {
+    assert.throws(() => new CiQualitySuiteRepository(createF15MockD1(), secret), /signing secret/i);
+  }
+});
+
+
+it('stores a snapshot with the real SQLite migration and does not replay a stale passing verdict', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { readFileSync } = await import('node:fs');
+  const sql = new DatabaseSync(':memory:');
+  sql.exec(readFileSync(new URL('../../../../db/migrations/r25-f15_automated_contract_load_regression_ci_suite.sql', import.meta.url), 'utf8'));
+  const db = { prepare(query) {
+    const stmt = sql.prepare(query);
+    return { bind: (...params) => {
+      const bind = Object.fromEntries(params.map((value, index) => [String(index + 1), value]));
+      return { first: async () => stmt.get(bind) ?? null, run: async () => ({ success: true, meta: stmt.run(bind) }) };
+    } };
+  } };
+  const repo = new CiQualitySuiteRepository(db, 'independent-test-signing-secret-minimum');
+  const first = await repo.createSnapshot('tenant-a', 'ci', fixtureEvidence, 'fixture');
+  assert.equal(first.record.gateVerdict, 'passed');
+  await assert.rejects(
+    () => repo.createSnapshot('tenant-a', 'ci', { ...fixtureEvidence, latencySamplesMs: [101] }, 'fixture'),
+    CiSuiteConflictError,
+  );
+  assert.equal(sql.prepare('SELECT COUNT(*) AS count FROM f15_ci_quality_snapshots').get().count, 1);
 });

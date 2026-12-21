@@ -9,6 +9,7 @@
  *    WebCrypto SHA-256 + HMAC-SHA256 integrity, Idempotency-Key replay, optimistic locking (409).
  */
 
+import { validateCreateCiSnapshotInput } from "./automated_contract_load_regression_ci_suite_schema.ts";
 import type {
   CiGateVerdict,
   CiSnapshotStatus,
@@ -103,7 +104,7 @@ async function sha256Hex(value: string): Promise<string> {
 async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(secret || 'f15-ephemeral-signing-key'),
+    encoder.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -163,11 +164,11 @@ export function evaluateIdorFuzzCases(cases: readonly IdorFuzzCase[]): CiQuality
   const findings: CiQualityFinding[] = [];
   for (const fc of cases) {
     const crossTenant = fc.callerTenantId !== fc.targetTenantId;
-    if (crossTenant && fc.observedStatus >= 200 && fc.observedStatus < 300) {
+    if (crossTenant && fc.observedStatus !== 403 && fc.observedStatus !== 404) {
       findings.push({
         category: 'idor_violation',
         severity: 'critical',
-        detail: `IDOR leak in ${fc.caseId}: tenant '${fc.callerTenantId}' accessed '${fc.targetTenantId}' with HTTP ${fc.observedStatus}`,
+        detail: `Cross-tenant check ${fc.caseId} did not confirm denial (HTTP ${fc.observedStatus})`,
       });
     }
   }
@@ -177,10 +178,13 @@ export function evaluateIdorFuzzCases(cases: readonly IdorFuzzCase[]): CiQuality
 export function computeP95(samples: readonly number[]): number {
   const sorted = [...samples].sort((a, b) => a - b);
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
-  return Number(sorted[idx].toFixed(2));
+  return sorted[idx];
 }
 
-export function evaluateCiQualityGate(input: CreateCiSnapshotInput): CiEvaluationSummary {
+export function evaluateCiQualityGate(evidence: CreateCiSnapshotInput): CiEvaluationSummary {
+  const validated = validateCreateCiSnapshotInput(evidence);
+  if (!validated.ok) throw new Error(`Invalid CI evidence: ${validated.message}`);
+  const input = validated.value;
   const driftFindings = detectContractDrift(input.baselineSchema, input.candidateSchema);
   const idorFindings = evaluateIdorFuzzCases(input.idorFuzzCases);
   const p95LatencyMs = computeP95(input.latencySamplesMs);
@@ -236,6 +240,9 @@ export class CiQualitySuiteRepository {
   private readonly signingSecret: string;
 
   constructor(db: D1Database, signingSecret: string) {
+    if (typeof signingSecret !== 'string' || signingSecret.length < 32 || signingSecret.trim() !== signingSecret) {
+      throw new Error('An independent CI signing secret of at least 32 characters is required.');
+    }
     this.db = db;
     this.signingSecret = signingSecret;
   }
@@ -248,6 +255,7 @@ export class CiQualitySuiteRepository {
   ): Promise<{ record: CiQualitySnapshotRecord; replayed: boolean; latencyMs: number }> {
     const startMs = Date.now();
     const cleanKey = idempotencyKey?.trim() || null;
+    const evalRes = evaluateCiQualityGate(input);
 
     if (cleanKey) {
       const existing = await this.db
@@ -259,6 +267,12 @@ export class CiQualitySuiteRepository {
         .bind(tenantId, cleanKey)
         .first<SnapshotRow>();
       if (existing) {
+        if (existing.suite_name !== input.suiteName.trim() || existing.git_sha !== input.gitSha.trim() ||
+            existing.gate_verdict !== evalRes.gateVerdict || existing.latency_budget_ms !== input.latencyBudgetMs ||
+            existing.p95_latency_ms !== evalRes.p95LatencyMs ||
+            existing.findings_json !== JSON.stringify(evalRes.findings)) {
+          throw new CiSuiteConflictError('Idempotency key is already used by different gate evidence.');
+        }
         return {
           record: rowToRecord(existing),
           replayed: true,
@@ -267,7 +281,6 @@ export class CiQualitySuiteRepository {
       }
     }
 
-    const evalRes = evaluateCiQualityGate(input);
     const id = `f15_${crypto.randomUUID()}`;
     const nowIso = new Date().toISOString();
     const findingsJson = JSON.stringify(evalRes.findings);
@@ -289,8 +302,8 @@ export class CiQualitySuiteRepository {
         id,
         tenantId,
         cleanKey,
-        input.suiteName,
-        input.gitSha,
+        input.suiteName.trim(),
+        input.gitSha.trim(),
         evalRes.contractDriftCount,
         evalRes.idorFuzzFailures,
         evalRes.p95LatencyMs,
@@ -317,8 +330,8 @@ export class CiQualitySuiteRepository {
         id,
         tenantId,
         idempotencyKey: cleanKey,
-        suiteName: input.suiteName,
-        gitSha: input.gitSha,
+        suiteName: input.suiteName.trim(),
+        gitSha: input.gitSha.trim(),
         contractDriftCount: evalRes.contractDriftCount,
         idorFuzzFailures: evalRes.idorFuzzFailures,
         p95LatencyMs: evalRes.p95LatencyMs,

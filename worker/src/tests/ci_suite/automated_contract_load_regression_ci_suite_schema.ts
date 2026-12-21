@@ -41,10 +41,11 @@ const ALLOWED_TYPES = new Set(['string', 'number', 'boolean', 'object', 'array']
 const ALLOWED_STATUSES = new Set<CiSnapshotStatus>(['completed', 'archived', 'superseded']);
 
 function parseSchemaFields(raw: unknown, label: string): ValidationResult<ContractFieldSpec[]> {
-  if (!Array.isArray(raw)) {
-    return { ok: false, code: 'VALIDATION_ERROR', message: `${label} must be an array.` };
+  if (!Array.isArray(raw) || raw.length > 256) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: `${label} must be an array of at most 256 entries.` };
   }
   const out: ContractFieldSpec[] = [];
+  const names = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       return { ok: false, code: 'VALIDATION_ERROR', message: `Each entry in ${label} must be an object.` };
@@ -52,9 +53,10 @@ function parseSchemaFields(raw: unknown, label: string): ValidationResult<Contra
     const o = item as Record<string, unknown>;
     const name = typeof o.name === 'string' ? o.name.trim() : '';
     const type = typeof o.type === 'string' ? o.type.trim() : '';
-    if (!name || !ALLOWED_TYPES.has(type)) {
+    if (!name || name.length > 256 || names.has(name) || !ALLOWED_TYPES.has(type) || typeof o.required !== 'boolean') {
       return { ok: false, code: 'VALIDATION_ERROR', message: `Invalid field spec in ${label}.` };
     }
+    names.add(name);
     out.push({
       name,
       type: type as ContractFieldSpec['type'],
@@ -78,13 +80,13 @@ export function validateCreateCiSnapshotInput(raw: unknown): ValidationResult<Cr
     return { ok: false, code: 'VALIDATION_ERROR', message: 'gitSha must be a 7..40 char hex commit SHA.' };
   }
 
-  const baseRes = parseSchemaFields(obj.baselineSchema ?? [], 'baselineSchema');
+  const baseRes = parseSchemaFields(obj.baselineSchema, 'baselineSchema');
   if (!baseRes.ok) return baseRes;
-  const candRes = parseSchemaFields(obj.candidateSchema ?? [], 'candidateSchema');
+  const candRes = parseSchemaFields(obj.candidateSchema, 'candidateSchema');
   if (!candRes.ok) return candRes;
 
-  const rawFuzz = obj.idorFuzzCases ?? [];
-  if (!Array.isArray(rawFuzz)) {
+  const rawFuzz = obj.idorFuzzCases;
+  if (!Array.isArray(rawFuzz) || rawFuzz.length > 256) {
     return { ok: false, code: 'VALIDATION_ERROR', message: 'idorFuzzCases must be an array.' };
   }
   const idorFuzzCases: IdorFuzzCase[] = [];
@@ -97,7 +99,11 @@ export function validateCreateCiSnapshotInput(raw: unknown): ValidationResult<Cr
       typeof f.caseId !== 'string' ||
       typeof f.callerTenantId !== 'string' ||
       typeof f.targetTenantId !== 'string' ||
-      typeof f.observedStatus !== 'number'
+      !f.caseId.trim() || f.caseId.length > 256 ||
+      !f.callerTenantId.trim() || f.callerTenantId.length > 256 ||
+      !f.targetTenantId.trim() || f.targetTenantId.length > 256 ||
+      typeof f.observedStatus !== 'number' || !Number.isInteger(f.observedStatus) ||
+      f.observedStatus < 100 || f.observedStatus > 599
     ) {
       return { ok: false, code: 'VALIDATION_ERROR', message: 'idorFuzzCases entry missing required fields.' };
     }
@@ -105,12 +111,16 @@ export function validateCreateCiSnapshotInput(raw: unknown): ValidationResult<Cr
       caseId: f.caseId.trim(),
       callerTenantId: f.callerTenantId.trim(),
       targetTenantId: f.targetTenantId.trim(),
-      observedStatus: Math.round(f.observedStatus),
+      observedStatus: f.observedStatus,
     });
   }
 
-  const rawSamples = obj.latencySamplesMs ?? [12];
-  if (!Array.isArray(rawSamples) || rawSamples.length === 0) {
+  if (!idorFuzzCases.some(check => check.callerTenantId !== check.targetTenantId)) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: 'At least one cross-tenant check is required.' };
+  }
+
+  const rawSamples = obj.latencySamplesMs;
+  if (!Array.isArray(rawSamples) || rawSamples.length === 0 || rawSamples.length > 4096) {
     return { ok: false, code: 'VALIDATION_ERROR', message: 'latencySamplesMs must be a non-empty number array.' };
   }
   const latencySamplesMs: number[] = [];
@@ -121,10 +131,10 @@ export function validateCreateCiSnapshotInput(raw: unknown): ValidationResult<Cr
     latencySamplesMs.push(n);
   }
 
-  const latencyBudgetMs =
-    typeof obj.latencyBudgetMs === 'number' && Number.isFinite(obj.latencyBudgetMs) && obj.latencyBudgetMs > 0
-      ? obj.latencyBudgetMs
-      : 120;
+  const latencyBudgetMs = obj.latencyBudgetMs;
+  if (typeof latencyBudgetMs !== 'number' || !Number.isFinite(latencyBudgetMs) || latencyBudgetMs <= 0) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: 'An explicit positive latencyBudgetMs is required.' };
+  }
 
   return {
     ok: true,
