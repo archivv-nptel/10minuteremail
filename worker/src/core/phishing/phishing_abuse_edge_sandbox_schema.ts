@@ -60,6 +60,7 @@ export interface PhishingSandboxRunRecord {
   idempotencyKey: string | null;
   senderEmail: string;
   subject: string;
+  /** Deduplicated HTTP(S) origins only; never navigate to them automatically. */
   urls: string[];
   riskScore: number;
   verdict: PhishingVerdict;

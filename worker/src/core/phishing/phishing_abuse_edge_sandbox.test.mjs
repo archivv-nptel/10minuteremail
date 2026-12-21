@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
 
 import {
   validateScanEmailInput,
@@ -529,4 +531,39 @@ describe('R25-F06 Phishing & Abuse Edge Sandbox — Layer 2', () => {
       PhishingSandboxNotFoundError,
     );
   });
+});
+
+it('retains only HTTP(S) origins in storage, replay and listing', async () => {
+  const db = createSqliteD1Database();
+  db.exec(readFileSync(new URL('../../../../db/migrations/r25-f06_phishing_abuse_edge_sandbox.sql', import.meta.url), 'utf8'));
+  const input = {
+    senderEmail: 'sender@example.test', subject: 'Synthetic scan', bodyText: 'Synthetic message.',
+    urls: [
+      'https://fixture-user:example-value@example.test/private-path?fixture=example-value#private-fragment',
+      'https://example.test/duplicate',
+      'mailto:hidden@example.test',
+      'not a URL',
+    ],
+    attachments: [],
+  };
+  const fresh = new PhishingSandboxRepository(db, TEST_SIGNING_SECRET);
+  const { run } = await fresh.createScan('tenant-fixture', 'tester', input, 'report-1');
+  assert.deepEqual(run.urls, ['https://example.test']);
+  assert.ok(run.signals.some(signal => signal.code === 'URL_USERINFO_OBFUSCATION'));
+  const persisted = await db.prepare('SELECT urls_json FROM f06_phishing_sandbox_runs WHERE id = ?')
+    .bind(run.id).first('urls_json');
+  assert.deepEqual(JSON.parse(persisted), ['https://example.test']);
+  assert.doesNotMatch(JSON.stringify(run), /private-path|private-fragment|example-value|fixture-user/);
+
+  // Older rows may contain complete URLs. Do not return them on subsequent reads.
+  await db.prepare('UPDATE f06_phishing_sandbox_runs SET urls_json = ? WHERE id = ?')
+    .bind(JSON.stringify(input.urls), run.id).run();
+  const reloaded = new PhishingSandboxRepository(db, TEST_SIGNING_SECRET);
+  const replay = await reloaded.createScan('tenant-fixture', 'tester', input, 'report-1');
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.run.urls, ['https://example.test']);
+  assert.equal(replay.run.auditChecksum, run.auditChecksum);
+  const list = await reloaded.listScans('tenant-fixture');
+  assert.deepEqual(list[0].urls, ['https://example.test']);
+  assert.deepEqual(await reloaded.listScans('other-tenant'), []);
 });

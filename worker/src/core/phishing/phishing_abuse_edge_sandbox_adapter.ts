@@ -105,6 +105,22 @@ function parseJsonArray<T>(raw: string): T[] {
   }
 }
 
+// Keep only origins after offline analysis. Userinfo, paths and URL parameters
+// can contain private mailbox links and are not needed in persisted reports.
+function reportUrlOrigins(values: readonly unknown[]): string[] {
+  const origins = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    try {
+      const url = new URL(value);
+      if (url.protocol === 'https:' || url.protocol === 'http:') origins.add(url.origin);
+    } catch {
+      // A malformed URL is not useful as retained report data.
+    }
+  }
+  return [...origins];
+}
+
 function mapRunRow(row: PhishingRunDbRow): PhishingSandboxRunRecord {
   return {
     id: row.id,
@@ -112,7 +128,7 @@ function mapRunRow(row: PhishingRunDbRow): PhishingSandboxRunRecord {
     idempotencyKey: row.idempotency_key,
     senderEmail: row.sender_email,
     subject: row.subject,
-    urls: parseJsonArray<string>(row.urls_json),
+    urls: reportUrlOrigins(parseJsonArray<unknown>(row.urls_json)),
     riskScore: Number(row.risk_score),
     verdict: row.verdict as PhishingVerdict,
     signals: parseJsonArray<PhishingSignal>(row.signals_json),
@@ -229,7 +245,8 @@ export class PhishingSandboxRepository {
 
     const nowIso = this.nowFn().toISOString();
     const status: PhishingRunStatus = 'completed';
-    const urlsJson = JSON.stringify(input.urls);
+    const retainedUrls = reportUrlOrigins(input.urls);
+    const urlsJson = JSON.stringify(retainedUrls);
     const signalsJson = JSON.stringify(evaluation.signals);
 
     await this.db
@@ -268,7 +285,7 @@ export class PhishingSandboxRepository {
       idempotencyKey: normalizedIdemKey,
       senderEmail: input.senderEmail,
       subject: input.subject,
-      urls: [...input.urls],
+      urls: retainedUrls,
       riskScore: evaluation.riskScore,
       verdict: evaluation.verdict,
       signals: evaluation.signals,
