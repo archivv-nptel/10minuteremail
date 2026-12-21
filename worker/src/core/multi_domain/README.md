@@ -9,8 +9,17 @@ the existing viewer, editor, or admin scope; mailbox tokens are not accepted
 by the route-management API. An unavailable D1 operation returns HTTP 503
 rather than pretending that an in-memory write was saved.
 
-This switch exposes route management only. It does not dispatch mail through
-those routes, configure DNS, or enable a UI.
+This switch exposes route management only. To opt into outbound selection,
+also set `ENABLE_R25_F01_OUTBOUND=true` and configure the deployment-owned
+`R25_F01_DOMAIN_TENANTS` JSON object with exact lowercase sender domains
+mapped to authorized tenant IDs. Neither callers nor route editors can change
+this ownership mapping. For a mapped domain, one active outbound or
+bidirectional route can select the existing `resend`, `smtp`, or
+`cloudflare` provider; unconfigured, unsupported, or ambiguous selection
+fails rather than trying a different provider. Unmapped domains, domains
+with no active match, and the existing verified-recipient path are unchanged.
+No custom SMTP endpoints, DNS changes, inbound dispatch, or DAG evaluation
+are enabled by this switch.
 
 For the local HTTP integration test, create a local Wrangler config from
 `worker/wrangler.toml.template`, then run `pnpm exec wrangler deploy --dry-run

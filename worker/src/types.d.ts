@@ -18,6 +18,8 @@ type SmtpImapProxyConfig = {
 }
 
 type Bindings = {
+    ENABLE_R25_F01_OUTBOUND?: string
+    R25_F01_DOMAIN_TENANTS?: string
     // bindings
     DB: D1Database
     KV: KVNamespace
