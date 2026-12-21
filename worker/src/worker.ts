@@ -18,6 +18,8 @@ import { email } from './email';
 import { scheduled } from './scheduled';
 import { getPasswords, getBooleanValue, getDomains, checkIsAdmin, getEnvStringList } from './utils';
 import { checkAccessControl } from './ip_blacklist';
+import { R25_F01_ROUTE_BASE } from './core/multi_domain/multi_domain_router_schema';
+import { serveConfiguredMultiDomainRouter } from './core/multi_domain/multi_domain_router_service';
 
 const API_PATHS = [
 	"/api/",
@@ -157,6 +159,9 @@ const checkoutUserRolePayload = async (
 		console.error(e);
 	}
 }
+
+// Router management is tenant-authenticated, not mailbox-authenticated.
+app.all(`${R25_F01_ROUTE_BASE}/*`, (c) => serveConfiguredMultiDomainRouter(c));
 
 // api auth
 app.use('/api/*', async (c, next) => {

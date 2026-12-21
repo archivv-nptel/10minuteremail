@@ -13,6 +13,7 @@ import { forwardEmail } from "./forward";
 import { EmailRuleSettings } from "../models";
 import { CONSTANTS } from "../constants";
 import { deleteRawMail, storeRawMail } from "./storage";
+import { resolveInboundMode } from "../core/multi_domain/inbound_dispatch";
 
 
 async function receiveEmail(
@@ -61,6 +62,18 @@ async function receiveEmail(
         console.error("check unknown address mail error", error);
     }
 
+    // Only the original SMTP delivery can opt out of forwarding and hooks.
+    // This route cannot change the envelope recipient or select a network destination.
+    const inboundMode = allowForward ? await resolveInboundMode(env, toAddress) : 'legacy';
+    if (inboundMode === 'mailbox-only') {
+        const mailbox = await env.DB.prepare("SELECT id FROM address WHERE name = ?")
+            .bind(toAddress).first("id");
+        if (!mailbox) {
+            message.setReject("Unknown address");
+            return;
+        }
+    }
+
     // remove attachment if configured or size > 2MB
     try {
         await remove_attachment_if_need(env, parsedEmailContext, message.from, toAddress, message.rawSize);
@@ -83,6 +96,10 @@ async function receiveEmail(
         return undefined;
     });
     if (storedMailId) onStored?.();
+    if (inboundMode === 'mailbox-only') {
+        if (!storedMailId) throw new Error('Inbound mailbox storage unavailable.');
+        return;
+    }
 
     // forward email
     const { deleteOriginal: deleteAfterForward } = allowForward

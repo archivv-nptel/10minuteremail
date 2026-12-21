@@ -5,6 +5,7 @@ import { Resend } from 'resend';
 import { WorkerMailer, WorkerMailerOptions } from 'worker-mailer';
 
 import i18n from '../i18n';
+import { dispatchViaOutboundProvider } from '../core/multi_domain/outbound_dispatch';
 import { CONSTANTS } from '../constants'
 import { getJsonSetting, getDomains, getBooleanValue, getJsonObjectValue, getDomainMapValue, getMailDomain, includesDomain } from '../utils';
 import { GeoData } from '../models'
@@ -194,21 +195,12 @@ export const sendMail = async (
     }
     const sendMailBindingEnabled = isSendMailBindingEnabled(c, mailDomain);
 
-    // send mail workflow
-    if (sendByVerifiedAddressList) {
-        // do not update balance
-    }
-    // send by resend
-    else if (resendEnabled) {
-        await sendMailByResend(c, address, reqJson);
-    }
-    else if (smtpConfig) {
-        await sendMailBySmtp(c, address, reqJson, smtpConfig);
-    }
-    else if (sendMailBindingEnabled) {
-        await sendMailByBinding(c, address, reqJson);
-    }
-    else {
+    // Keep verified-recipient delivery and all quota/balance checks intact.
+    if (!sendByVerifiedAddressList && !await dispatchViaOutboundProvider(c.env, mailDomain, {
+        ...(resendEnabled ? { resend: () => sendMailByResend(c, address, reqJson) } : {}),
+        ...(smtpConfig ? { smtp: () => sendMailBySmtp(c, address, reqJson, smtpConfig) } : {}),
+        ...(sendMailBindingEnabled ? { cloudflare: () => sendMailByBinding(c, address, reqJson) } : {}),
+    })) {
         throw new Error(`${msgs.EnableResendOrSmtpOrSendMailMsg} (${mailDomain})`);
     }
     await increaseSendMailLimitCount(c);
