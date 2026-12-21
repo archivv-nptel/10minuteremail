@@ -2,7 +2,8 @@
  * Feature R25-F02: Rust WASM MIME & S/MIME Parser v2 — Fail-Closed Hono API
  * Part of #1 (R25-F02)
  */
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { ProdAuthConfig } from '../../auth/prod_auth_guard.ts';
 import { requireAuthenticatedPrincipal } from '../../auth/prod_auth_guard.ts';
 import {
@@ -13,6 +14,7 @@ import {
   R25_F02_CLOUDEVENT_TYPE,
   R25_F02_FEATURE_ID,
   R25_F02_ROUTE_BASE,
+  R25_F02_MAX_RAW_MIME_BYTES,
   validateParseMimeInput,
   validateUpdateMimeJobInput,
 } from './rust_wasm_mime_smime_parser_schema.ts';
@@ -20,11 +22,33 @@ import {
 export interface MimeParserAppOptions {
   repository?: MimeSmimeParserRepository;
   authConfig?: ProdAuthConfig;
+  preAuthenticate?: boolean;
 }
 
 export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Hono {
   const app = new Hono();
   const repo = options.repository ?? new MimeSmimeParserRepository();
+
+  app.onError((err, c) => {
+    if (!(err instanceof MimeParserDomainError)) throw err;
+    return c.json({ ok: false, error: { code: err.code, message: err.message } }, err.status);
+  });
+
+  if (options.preAuthenticate) {
+    app.use(`${R25_F02_ROUTE_BASE}/*`, async (c, next) => {
+      const auth = await requireAuthenticatedPrincipal(c, { requiredRole: 'viewer', config: options.authConfig });
+      if (!auth.ok) return auth.response;
+      await next();
+    });
+  }
+
+  // A JSON encoder can use up to six bytes per escaped byte of MIME.
+  app.use(`${R25_F02_ROUTE_BASE}/*`, bodyLimit({
+    maxSize: R25_F02_MAX_RAW_MIME_BYTES * 6 + 4096,
+    onError: (c) => c.json({ ok: false, error: {
+      code: 'MIME_REQUEST_TOO_LARGE', message: 'MIME request exceeds the body limit.',
+    } }, 413),
+  }));
 
   app.get(`${R25_F02_ROUTE_BASE}/health`, async (c) => {
     const started = performance.now();
@@ -196,3 +220,33 @@ export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Ho
 
 export const mimeSmimeParserApi = createMimeSmimeParserApp();
 export default mimeSmimeParserApi;
+
+interface MimeWorkerBindings {
+  DB?: D1Database;
+  ENABLE_R25_F02_MIME?: string;
+  PROD_AUTH_SIGNING_SECRET?: string;
+  R25_F02_MIME_AUDIT_SECRET?: string;
+}
+
+export async function serveConfiguredMimeParser(c: Context): Promise<Response> {
+  const env = c.env as MimeWorkerBindings;
+  if (env.ENABLE_R25_F02_MIME !== 'true') {
+    return c.json({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found.' } }, 404);
+  }
+  if (!env.DB || typeof env.PROD_AUTH_SIGNING_SECRET !== 'string' ||
+      env.PROD_AUTH_SIGNING_SECRET.trim().length < 32 ||
+      typeof env.R25_F02_MIME_AUDIT_SECRET !== 'string' ||
+      env.R25_F02_MIME_AUDIT_SECRET.trim().length < 32) {
+    return c.json({ ok: false, error: {
+      code: 'MIME_NOT_CONFIGURED', message: 'MIME parser configuration is incomplete.',
+    } }, 503);
+  }
+  const api = createMimeSmimeParserApp({
+    repository: new MimeSmimeParserRepository({
+      db: env.DB, sealSecret: env.R25_F02_MIME_AUDIT_SECRET, requireDurableStorage: true,
+    }),
+    authConfig: { signingSecret: env.PROD_AUTH_SIGNING_SECRET },
+    preAuthenticate: true,
+  });
+  return api.fetch(c.req.raw, c.env);
+}

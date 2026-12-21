@@ -1,0 +1,68 @@
+// Build the Worker using Wrangler's deploy --dry-run, then pass the absolute
+// bundled entry path as WORKER_BUNDLE and run this file with node --test.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { env as processEnv } from 'node:process';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { signProdAuthToken } from '../../auth/prod_auth_guard.ts';
+import { createSqliteD1Database } from '../test_d1_helper.mjs';
+import { R25_F02_ROUTE_BASE } from './rust_wasm_mime_smime_parser_schema.ts';
+
+test('bundled Worker gates MIME parsing and persists authenticated jobs', async () => {
+  globalThis.self = globalThis;
+  const mock = registerHooks({ resolve(specifier, context, next) {
+    if (specifier === 'cloudflare:sockets') {
+      return next('data:text/javascript,export function connect(){throw new Error("Unexpected SMTP connection")}', context);
+    }
+    return next(specifier, context);
+  } });
+  const { default: worker } = await import(pathToFileURL(processEnv.WORKER_BUNDLE).href)
+    .finally(() => mock.deregister());
+  const db = Object.assign(createSqliteD1Database(), {
+    async batch(statements) {
+      this.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        this.exec('COMMIT');
+        return results;
+      } catch (error) {
+        this.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  });
+  const authSecret = 'test-only-prod-auth-worker-mime-2026';
+  const env = { DB: db, JWT_SECRET: 'test-only-legacy-auth', PROD_AUTH_SIGNING_SECRET: authSecret,
+    R25_F02_MIME_AUDIT_SECRET: 'test-only-worker-mime-audit-secret-2026' };
+  const send = (path, options = {}, bindings = env) =>
+    worker.fetch(new Request('https://worker.example.test' + path, options), bindings);
+  const jobs = `${R25_F02_ROUTE_BASE}/jobs`;
+  const parse = `${R25_F02_ROUTE_BASE}/parse`;
+  assert.equal((await send(jobs)).status, 404);
+  env.ENABLE_R25_F02_MIME = 'true';
+  assert.equal((await send(jobs, {}, { ...env, R25_F02_MIME_AUDIT_SECRET: '' })).status, 503);
+  assert.equal((await send(jobs)).status, 401);
+  const token = await signProdAuthToken({ actorId: 'worker-test', tenantId: 'tenant-a', roles: ['admin'] }, authSecret);
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+  const payload = { idempotencyKey: 'bundled-mime', rawMime: 'From: billing@example.com\r\nSubject: Invoice\r\n\r\nSample body' };
+  const post = { method: 'POST', headers, body: JSON.stringify(payload) };
+  assert.equal((await send(parse, post)).status, 503);
+  db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+  const created = await send(parse, post);
+  assert.equal(created.status, 201);
+  const { job } = await created.json();
+  assert.equal(job.subject, 'Invoice');
+  assert.equal(job.smime.verified, false);
+  const oversized = await send(parse, { ...post, body: ' '.repeat(7 * 1024 * 1024) });
+  assert.equal(oversized.status, 413);
+  const listed = await (await send(jobs, { headers })).json();
+  assert.equal(listed.jobs[0].id, job.id);
+  assert.equal(listed.usage.totalParsedMessages, 1);
+  assert.equal((await send(jobs + '?tenantId=tenant-b', { headers })).status, 403);
+  assert.equal((await send('/api/settings', { headers })).status, 401);
+  assert.equal((await send(jobs + '/' + job.id, { method: 'DELETE', headers })).status, 200);
+  assert.deepEqual((await (await send(jobs, { headers })).json()).jobs, []);
+});

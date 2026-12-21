@@ -3,6 +3,9 @@ import { cors } from 'hono/cors';
 import { Jwt } from 'hono/utils/jwt'
 import { addressJwtAuth } from './address_auth';
 
+import { R25_F02_ROUTE_BASE } from './core/rust/rust_wasm_mime_smime_parser_schema';
+import { serveConfiguredMimeParser } from './core/rust/rust_wasm_mime_smime_parser_service';
+
 import { api as commonApi } from './commom_api';
 import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
@@ -116,6 +119,9 @@ app.use('/*', async (c, next) => {
 	}
 	await next()
 });
+
+// MIME parsing uses production tenant credentials rather than mailbox tokens.
+app.all(`${R25_F02_ROUTE_BASE}/*`, (c) => serveConfiguredMimeParser(c));
 
 const checkUserPayload = async (
 	c: Context<HonoCustomType>

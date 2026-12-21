@@ -251,6 +251,7 @@ function hydrateJobFromD1Row(row: D1MimeJobRow): MimeParseJobRecord {
 }
 
 export interface MimeParserRepoOptions {
+  requireDurableStorage?: boolean;
   db?: D1Database;
   sealSecret?: string;
   nowFn?: () => Date;
@@ -260,6 +261,7 @@ export class MimeSmimeParserRepository {
   private readonly db?: D1Database;
   private readonly sealSecret: string;
   private readonly nowFn: () => Date;
+  private readonly requireDurableStorage: boolean;
 
   // Strictly tenant-scoped maps (pure unit-test / degraded fallback): key = `${tenantId}::${id}`
   private readonly jobsByCompositeKey = new Map<string, MimeParseJobRecord>();
@@ -271,6 +273,8 @@ export class MimeSmimeParserRepository {
 
   constructor(options: MimeParserRepoOptions = {}) {
     this.db = options.db;
+    this.requireDurableStorage = options.requireDurableStorage ?? false;
+    if (this.requireDurableStorage && !this.db) this.storageFailure();
     if (options.sealSecret !== undefined) {
       this.sealSecret = assertNonEmptySecret(options.sealSecret);
     } else if (this.db) {
@@ -279,6 +283,10 @@ export class MimeSmimeParserRepository {
       this.sealSecret = generateEphemeralSecret();
     }
     this.nowFn = options.nowFn ?? (() => new Date());
+  }
+
+  private storageFailure(): never {
+    throw new MimeParserDomainError('MIME_STORAGE_UNAVAILABLE', 'MIME job storage is unavailable.', 503);
   }
 
   private compositeKey(tenantId: string, id: string): string {
@@ -298,12 +306,14 @@ export class MimeSmimeParserRepository {
       ).bind(tenantId).first();
       return 'd1';
     } catch {
+      if (this.requireDurableStorage) this.storageFailure();
       return 'local_fallback';
     }
   }
 
   setTenantDegraded(tenantId: string, degraded: boolean): void {
     if (degraded) {
+      if (this.requireDurableStorage) this.storageFailure();
       this.degradedTenants.add(tenantId);
     } else {
       this.degradedTenants.delete(tenantId);
@@ -338,6 +348,7 @@ export class MimeSmimeParserRepository {
           updatedAt: row?.updated_at ?? this.nowFn().toISOString(),
         };
       } catch {
+        if (this.requireDurableStorage) this.storageFailure();
         this.degradedTenants.add(tenantId);
       }
     }
@@ -458,6 +469,7 @@ export class MimeSmimeParserRepository {
         serverLatencyMs: latency,
       }));
     } catch {
+      if (this.requireDurableStorage) this.storageFailure();
       this.degradedTenants.add(tenantId);
       return this.listJobsFromMemory(tenantId);
     }
@@ -491,6 +503,7 @@ export class MimeSmimeParserRepository {
         serverLatencyMs: Number((performance.now() - started).toFixed(3)),
       };
     } catch {
+      if (this.requireDurableStorage) this.storageFailure();
       this.degradedTenants.add(tenantId);
       return this.getJobFromMemory(tenantId, id);
     }
@@ -532,6 +545,7 @@ export class MimeSmimeParserRepository {
         const existing = await this.readPersistedReplay(db, tenantId, input.idempotencyKey, started);
         if (existing) return { job: existing, replayed: true };
       } catch {
+        if (this.requireDurableStorage) this.storageFailure();
         this.degradedTenants.add(tenantId);
       }
     }
@@ -622,6 +636,7 @@ export class MimeSmimeParserRepository {
         const winner = await this.readPersistedReplay(db, tenantId, input.idempotencyKey, started)
           .catch(() => null);
         if (winner) return { job: winner, replayed: true };
+        if (this.requireDurableStorage) this.storageFailure();
         this.degradedTenants.add(tenantId);
       }
     }
@@ -670,6 +685,7 @@ export class MimeSmimeParserRepository {
           .bind(tenantId, id)
           .first<D1MimeJobRow>();
       } catch {
+        if (this.requireDurableStorage) this.storageFailure();
         this.degradedTenants.add(tenantId);
       }
 
@@ -717,7 +733,7 @@ export class MimeSmimeParserRepository {
             id,
             expectedVersion,
           )
-          .run();
+          .run().catch(() => this.storageFailure());
 
         if ((updateRes.meta?.changes ?? 0) === 0) {
           throw new MimeParserDomainError(
@@ -817,6 +833,7 @@ export class MimeSmimeParserRepository {
         }
         return (delRes?.meta?.changes ?? 0) > 0;
       } catch {
+        if (this.requireDurableStorage) this.storageFailure();
         this.degradedTenants.add(tenantId);
       }
     }
