@@ -323,7 +323,7 @@ export function createProdSuiteClient(options?: ProdSuiteClientOptions) {
         `${PROD_BATCH1_ENDPOINTS.domains}/routes/${encodeURIComponent(id)}`,
         creds,
         {
-          method: 'PATCH',
+          method: 'PUT',
           body: payload,
         }
       );

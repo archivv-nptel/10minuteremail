@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import MultiDomainRouterPanel, { type MultiDomainRouteItem } from '../components/prod/MultiDomainRouterPanel.vue';
 import {
   createProdSuiteClient,
   ProdApiError,
@@ -149,6 +150,9 @@ const auth = reactive<ProdAuthCredentials>({
 const activeTab = ref<FeatureKey>(resolveInitialTab(props.initialTab));
 const viewState = ref<ViewState>('empty');
 const items = ref<ProdRecord[]>([]);
+const domainRoutes = ref<MultiDomainRouteItem[]>([]);
+const domainUsage = ref(0);
+let loadGeneration = 0;
 const isDegraded = ref<boolean>(false);
 const storageMode = ref<string>('primary');
 const errorState = ref<ErrorDisplay | null>(null);
@@ -513,6 +517,39 @@ function toProdRecord(raw: unknown, index: number): ProdRecord {
   };
 }
 
+function isDomainRoute(value: unknown): value is MultiDomainRouteItem {
+  return isRecordObject(value) &&
+    typeof value.id === 'string' && typeof value.domain === 'string' &&
+    typeof value.targetPool === 'string' && typeof value.version === 'number' &&
+    ['inbound', 'outbound', 'bidirectional'].includes(String(value.direction)) &&
+    ['active', 'paused', 'draining'].includes(String(value.status));
+}
+
+function applyDomainResponse(response: unknown): void {
+  if (!isRecordObject(response) || !Array.isArray(response.routes) ||
+      !response.routes.every(isDomainRoute)) {
+    // Preserve the generic compatibility path for older backends.
+    if (isRecordObject(response) && Array.isArray(response.items)) {
+      applyListResponse(response);
+      return;
+    }
+    throw new Error('Invalid domain routes response');
+  }
+  domainRoutes.value = response.routes;
+  domainUsage.value = typeof response.usageCount === 'number' ? response.usageCount : 0;
+  applyListResponse({ ...response, items: response.routes });
+}
+
+function openDomainEdit(id: string): void {
+  const record = items.value.find((item) => item.id === id);
+  if (record) openEditModal(record);
+}
+
+function deleteDomainRoute(id: string): void {
+  const record = items.value.find((item) => item.id === id);
+  if (!actionInFlight.value && record) void handleDelete(record);
+}
+
 function applyListResponse(response: unknown): void {
   let rawItems: unknown[] = [];
   let degradedFlag = false;
@@ -576,12 +613,26 @@ function captureError(err: unknown): void {
   viewState.value = 'error';
 }
 
+watch(() => [auth.mode, auth.token] as const, () => {
+  loadGeneration += 1;
+  items.value = [];
+  domainRoutes.value = [];
+  domainUsage.value = 0;
+  closeEditModal();
+  viewState.value = 'empty';
+  errorState.value = null;
+  isDegraded.value = false;
+}, { flush: 'sync' });
+
 function selectTab(key: FeatureKey): void {
   if (activeTab.value === key) {
     return;
   }
   activeTab.value = key;
+  loadGeneration += 1;
   items.value = [];
+  domainRoutes.value = [];
+  domainUsage.value = 0;
   isDegraded.value = false;
   storageMode.value = 'primary';
   errorState.value = null;
@@ -651,6 +702,7 @@ async function handleRevokeApiKey(id: string): Promise<void> {
 }
 
 async function loadActiveFeature(): Promise<void> {
+  const generation = ++loadGeneration;
   viewState.value = 'loading';
   errorState.value = null;
   const creds = getCredentials();
@@ -739,9 +791,11 @@ async function loadActiveFeature(): Promise<void> {
       case 'openWeightModels': response = await client.value.listOpenWeightModels(creds); break;
       case 'nlExecutions': response = await client.value.listNlExecutions(creds); break;
     }
-    applyListResponse(response);
+    if (generation !== loadGeneration) return;
+    if (activeTab.value === 'domains') applyDomainResponse(response);
+    else applyListResponse(response);
   } catch (err: unknown) {
-    captureError(err);
+    if (generation === loadGeneration) captureError(err);
   }
 }
 
@@ -1486,7 +1540,7 @@ async function handleCreate(): Promise<void> {
 function getDefaultPatchPayload(record: ProdRecord): Record<string, unknown> {
   const expectedVersion = record.version;
   switch (activeTab.value) {
-    case 'domains': return { expectedVersion, status: record.status === 'active' ? 'verified' : 'active' };
+    case 'domains': return { expectedVersion, status: record.status === 'active' ? 'paused' : 'active' };
     case 'mimeParser': return { expectedVersion, status: 'verified' };
     case 'otpExtract': return { expectedVersion, status: 'confirmed' };
     case 'e2eeVault': return { expectedVersion, label: `${record.title} (v${expectedVersion + 1})` };
@@ -2137,7 +2191,17 @@ async function handleStreamProgress(): Promise<void> {
         data-testid="healthy-state"
         class="records-section"
       >
-        <table class="records-table">
+        <MultiDomainRouterPanel
+          v-if="activeTab === 'domains' && domainRoutes.length > 0"
+          :state="isDegraded ? 'degraded' : 'healthy'"
+          :routes="domainRoutes"
+          :usage-count="domainUsage"
+          :busy="actionInFlight"
+          @refresh="loadActiveFeature"
+          @select-route="openDomainEdit"
+          @delete-route="deleteDomainRoute"
+        />
+        <table v-else class="records-table">
           <thead>
             <tr>
               <th scope="col">ID</th>

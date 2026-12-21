@@ -16,11 +16,13 @@ const props = withDefaults(
     routes?: ReadonlyArray<MultiDomainRouteItem>;
     error?: ProdPanelError | null;
     usageCount?: number;
+    busy?: boolean;
   }>(),
   {
     routes: () => [],
     error: null,
     usageCount: 0,
+    busy: false,
   },
 );
 
@@ -54,7 +56,7 @@ function handleDelete(routeId: string): void {
       <div>
         <h2 class="prod-router-title">Multi-Domain Inbound/Outbound Router</h2>
         <p class="prod-router-usage" data-testid="router-usage-count">
-          Immutable dispatches: <strong>{{ props.usageCount }}</strong>
+          Recorded route creations: <strong>{{ props.usageCount }}</strong>
         </p>
       </div>
       <button
@@ -152,6 +154,7 @@ function handleDelete(routeId: string): void {
                 class="prod-router-btn prod-router-btn--danger"
                 :aria-label="`Delete route ${route.domain}`"
                 :data-testid="`router-delete-${route.id}`"
+                :disabled="props.busy"
                 @click="handleDelete(route.id)"
               >
                 Delete
