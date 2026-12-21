@@ -75,4 +75,30 @@ test('bundled Worker gates MIME parsing and persists authenticated jobs', async 
   assert.equal((await send('/api/settings', { headers })).status, 401);
   assert.equal((await send(jobs + '/' + job.id, { method: 'DELETE', headers })).status, 200);
   assert.deepEqual((await (await send(jobs, { headers })).json()).jobs, []);
+
+  const streamPath = `${R25_F02_ROUTE_BASE}/stream`;
+  assert.equal((await send(streamPath)).status, 401);
+  assert.equal((await send(streamPath + '?tenantId=foreign', { headers })).status, 403);
+  const stream = await send(streamPath, { headers });
+  assert.equal(stream.status, 200);
+  assert.match(stream.headers.get('content-type'), /text\/event-stream/);
+  assert.equal(stream.headers.get('cache-control'), 'no-store');
+  const reader = stream.body.getReader();
+  const decoder = new TextDecoder();
+  const initial = decoder.decode((await reader.read()).value);
+  assert.match(initial, /event: progress/);
+  assert.match(initial, /"records":0/);
+  const newJob = await send(parse, {
+    ...post, headers: { ...headers, 'Idempotency-Key': 'new-job' },
+  });
+  assert.equal(newJob.status, 201);
+  let observed = '';
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    observed += decoder.decode(chunk.value, { stream: true });
+  }
+  assert.match(observed, /"revisions":1/);
+  assert.match(observed, /event: done/);
+  assert.doesNotMatch(observed, /fixture@example|rawMime|target_pool/);
 });

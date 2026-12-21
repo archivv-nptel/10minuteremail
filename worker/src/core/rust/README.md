@@ -19,3 +19,9 @@ using a local config derived from `worker/wrangler.toml.template`. Point
 `WORKER_BUNDLE` at the absolute path to its `worker.js`, then run
 `node --test --experimental-strip-types src/core/rust/r25_f02_worker.integration.mjs`
 in `worker/`. It exercises the bundled HTTP entry with SQLite and no deployment.
+
+The feature API also supports a short `GET /stream` watch for authenticated
+viewers. It sends tenant-scoped aggregate progress, another progress event
+if persisted counts or revisions change, and then a done event. It does not
+send record identifiers, mail content, or routing rules. It is not a durable
+background-job queue.
