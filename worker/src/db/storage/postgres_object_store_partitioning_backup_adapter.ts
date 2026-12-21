@@ -198,6 +198,27 @@ export class StoragePartitionRepository {
       .run();
   }
 
+  private async mutateWithUsage(
+    mutation: D1PreparedStatement,
+    tenantId: string,
+    partitionId: string,
+    action: string,
+    startedAtMs: number,
+    createdAt: string,
+  ): Promise<number> {
+    const ledger = this.db.prepare(
+      `INSERT INTO f17_storage_usage_ledger (id, tenant_id, partition_id, action, latency_ms, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE changes() = 1`,
+    ).bind(crypto.randomUUID(), tenantId, partitionId, action, Math.max(0, Date.now() - startedAtMs), createdAt);
+    const result = await this.db.batch([mutation, ledger]);
+    const changed = result[0]?.meta?.changes;
+    if (result.length !== 2 || result.some(row => !row.success) ||
+        (changed !== 0 && changed !== 1) || changed !== result[1]?.meta?.changes) {
+      throw new Error('Storage catalog write and usage ledger were not confirmed.');
+    }
+    return changed;
+  }
+
   async verifyPartitionHmac(record: StoragePartitionRecord): Promise<boolean> {
     const payload = buildHmacCanonicalPayload({
       id: record.id,
@@ -328,7 +349,7 @@ export class StoragePartitionRepository {
     );
 
     try {
-      await this.db
+      const insert = this.db
         .prepare(
           `INSERT INTO f17_storage_partition_catalog (
             id,
@@ -369,8 +390,10 @@ export class StoragePartitionRepository {
           version,
           now,
           now,
-        )
-        .run();
+        );
+      if (await this.mutateWithUsage(insert, normalizedTenantId, id, 'create', startedAtMs, now) !== 1) {
+        throw new Error('Storage catalog insert did not write a partition.');
+      }
     } catch (error) {
       if (normalizedIdempotencyKey !== null) {
         const raced = await this.db
@@ -395,14 +418,6 @@ export class StoragePartitionRepository {
       }
       throw error;
     }
-
-    await this.appendUsageLedger(
-      normalizedTenantId,
-      id,
-      'create',
-      startedAtMs,
-      now,
-    );
 
     return {
       id,
@@ -561,7 +576,7 @@ export class StoragePartitionRepository {
       }),
     );
 
-    const updateResult = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f17_storage_partition_catalog
          SET storage_tier = ?,
@@ -587,23 +602,14 @@ export class StoragePartitionRepository {
         normalizedTenantId,
         normalizedId,
         input.expectedVersion,
-      )
-      .run();
+      );
 
-    const changedRows = Number(updateResult.meta?.changes ?? 0);
+    const changedRows = await this.mutateWithUsage(update, normalizedTenantId, normalizedId, 'update', startedAtMs, now);
     if (changedRows === 0) {
       throw new StoragePartitionConflictError(
         `concurrent modification detected for partition ${normalizedId}`,
       );
     }
-
-    await this.appendUsageLedger(
-      normalizedTenantId,
-      normalizedId,
-      'update',
-      startedAtMs,
-      now,
-    );
 
     return {
       ...existing,
@@ -680,7 +686,7 @@ export class StoragePartitionRepository {
       }),
     );
 
-    const deleteResult = await this.db
+    const archive = this.db
       .prepare(
         `UPDATE f17_storage_partition_catalog
          SET status = ?,
@@ -704,23 +710,14 @@ export class StoragePartitionRepository {
         normalizedTenantId,
         normalizedId,
         existing.version,
-      )
-      .run();
+      );
 
-    const changedRows = Number(deleteResult.meta?.changes ?? 0);
+    const changedRows = await this.mutateWithUsage(archive, normalizedTenantId, normalizedId, 'delete', startedAtMs, now);
     if (changedRows === 0) {
       throw new StoragePartitionConflictError(
         `concurrent modification detected while deleting partition ${normalizedId}`,
       );
     }
-
-    await this.appendUsageLedger(
-      normalizedTenantId,
-      normalizedId,
-      'delete',
-      startedAtMs,
-      now,
-    );
 
     return {
       ...existing,

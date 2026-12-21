@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,50 +15,26 @@ import {
   StoragePartitionRepository,
 } from './postgres_object_store_partitioning_backup_adapter.ts';
 
-const F17_DDL = `
-CREATE TABLE IF NOT EXISTS f17_storage_partition_catalog (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL,
-    idempotency_key TEXT,
-    partition_key TEXT NOT NULL,
-    shard_bucket INTEGER NOT NULL,
-    time_window_start TEXT NOT NULL,
-    time_window_end TEXT NOT NULL,
-    storage_tier TEXT NOT NULL DEFAULT 'hot',
-    retention_days INTEGER NOT NULL DEFAULT 30,
-    backup_manifest_json TEXT NOT NULL,
-    backup_checksum_sha256 TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'active',
-    audit_checksum TEXT NOT NULL,
-    partition_hmac TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    deleted_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_f17_partitions_tenant_created
-    ON f17_storage_partition_catalog (tenant_id, deleted_at, created_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_f17_partitions_tenant_idempotency
-    ON f17_storage_partition_catalog (tenant_id, idempotency_key)
-    WHERE idempotency_key IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS f17_storage_usage_ledger (
-    id TEXT PRIMARY KEY,
-    tenant_id TEXT NOT NULL,
-    partition_id TEXT,
-    action TEXT NOT NULL,
-    latency_ms INTEGER NOT NULL,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_f17_ledger_tenant
-    ON f17_storage_usage_ledger (tenant_id, created_at DESC);
-`;
+const F17_DDL = readFileSync(new URL(
+  '../../../../db/migrations/r25-f17_postgres_object_store_partitioning_backup.sql', import.meta.url,
+), 'utf8');
 
 function createSqliteD1Harness() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(F17_DDL);
 
   const d1 = {
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const results = statements.map(statement => statement.runSync());
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       let boundParams = [];
       return {
@@ -76,6 +53,9 @@ function createSqliteD1Harness() {
           return { success: true, results };
         },
         async run() {
+          return this.runSync();
+        },
+        runSync() {
           const stmt = sqlite.prepare(sql);
           const info = stmt.run(...boundParams);
           return {
@@ -432,4 +412,32 @@ describe('R25-F17 Postgres/Object-Store Partitioning & Backup', () => {
       sqlite.close();
     });
   });
+});
+
+it('rolls back catalog create, update, and archive if the audit ledger cannot be written', async () => {
+  const { sqlite, d1 } = createSqliteD1Harness();
+  const repo = new StoragePartitionRepository(d1, 'synthetic-storage-signing-secret');
+  const input = { timeWindowStart: '2026-12-14T00:00:00.000Z', timeWindowEnd: '2026-12-15T00:00:00.000Z' };
+  const fail = () => sqlite.exec(`CREATE TRIGGER fail_storage_ledger BEFORE INSERT ON f17_storage_usage_ledger
+    BEGIN SELECT RAISE(ABORT, 'synthetic ledger failure'); END;`);
+  const recover = () => sqlite.exec('DROP TRIGGER fail_storage_ledger');
+  const load = () => sqlite.prepare('SELECT * FROM f17_storage_partition_catalog').all();
+  fail();
+  await assert.rejects(() => repo.createPartition('tenant-a', 'actor-a', input, 'fixture'));
+  assert.deepEqual(load(), []);
+  recover();
+  const entry = await repo.createPartition('tenant-a', 'actor-a', input, 'fixture');
+  const state = load();
+  fail();
+  await assert.rejects(() => repo.updatePartition('tenant-a', 'actor-a', entry.id, {
+    expectedVersion: 1, retentionDays: 45,
+  }));
+  assert.deepEqual(load(), state);
+  await assert.rejects(() => repo.deletePartition('tenant-a', 'actor-a', entry.id));
+  assert.deepEqual(load(), state);
+  recover();
+  const archived = await repo.deletePartition('tenant-a', 'actor-a', entry.id);
+  assert.equal(archived.status, 'archived');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM f17_storage_usage_ledger').get().n, 2);
+  sqlite.close();
 });
