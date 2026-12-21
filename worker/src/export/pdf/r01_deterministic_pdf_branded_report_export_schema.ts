@@ -1,5 +1,5 @@
 export type PdfProfile = 'PDF/A-1b' | 'PDF/A-2b' | 'PDF/UA-1';
-export type ExportJobStatus = 'queued' | 'rendered' | 'archived';
+export type ExportJobStatus = 'queued' | 'archived';
 
 export interface ReportSection {
   heading: string;
@@ -28,8 +28,11 @@ export interface DocumentExportRecord {
   templateName: string;
   brandTitle: string;
   pdfProfile: PdfProfile;
+  artifactKind: 'html+ast';
+  pdfReady: false;
   serializedHtml: string;
   astManifestJson: string;
+  /** Digest of the HTML and AST, never of PDF bytes. */
   outputSha256: string;
   renderDurationMs: number;
   status: ExportJobStatus;
@@ -46,7 +49,7 @@ export type ValidationResult<T> =
   | { ok: false; code: string; message: string };
 
 const PDF_PROFILES: readonly PdfProfile[] = ['PDF/A-1b', 'PDF/A-2b', 'PDF/UA-1'];
-const EXPORT_JOB_STATUSES: readonly ExportJobStatus[] = ['queued', 'rendered', 'archived'];
+const EXPORT_JOB_STATUSES: readonly ExportJobStatus[] = ['queued', 'archived'];
 const TEMPLATE_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 function validateSections(raw: unknown): ValidationResult<ReportSection[]> {
@@ -58,6 +61,8 @@ function validateSections(raw: unknown): ValidationResult<ReportSection[]> {
     };
   }
   const normalized: ReportSection[] = [];
+  const encoder = new TextEncoder();
+  let sourceBytes = 0;
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -83,6 +88,10 @@ function validateSections(raw: unknown): ValidationResult<ReportSection[]> {
         code: 'VALIDATION_ERROR',
         message: `sections[${i}].body must be a non-empty string <= 20000 chars.`,
       };
+    }
+    sourceBytes += encoder.encode(heading).byteLength + encoder.encode(body).byteLength;
+    if (sourceBytes > 256 * 1024) {
+      return { ok: false, code: 'VALIDATION_ERROR', message: 'Sections must fit in 256 KiB of UTF-8 source text.' };
     }
     normalized.push({ heading, body });
   }
@@ -212,7 +221,7 @@ export function validateUpdateDocumentExportInput(
       return {
         ok: false,
         code: 'VALIDATION_ERROR',
-        message: 'status must be queued, rendered, or archived.',
+        message: 'status must be queued or archived.',
       };
     }
     result.status = obj.status as ExportJobStatus;

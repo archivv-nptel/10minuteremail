@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS f24_document_export_jobs (
     ast_manifest_json TEXT NOT NULL,
     output_sha256 TEXT NOT NULL,
     render_duration_ms INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'rendered',
+    status TEXT NOT NULL DEFAULT 'queued',
     audit_checksum TEXT NOT NULL,
     export_hmac TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,

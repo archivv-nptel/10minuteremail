@@ -195,7 +195,7 @@ describe('R25-F24 R01 Deterministic PDF & Branded Report Export', () => {
     );
     assert.equal(c1.replayed, false);
     assert.equal(c1.record.version, 1);
-    assert.equal(c1.record.status, 'rendered');
+    assert.equal(c1.record.status, 'queued');
 
     const c2 = await repo.create(
       'tenant-a',
@@ -245,4 +245,33 @@ describe('R25-F24 R01 Deterministic PDF & Branded Report Export', () => {
     assert.equal(await repo.countUsageEvents('tenant-a'), 4);
     assert.equal(await repo.countUsageEvents('tenant-b'), 0);
   });
+});
+
+it('exposes only source artifacts and refuses to claim that a PDF was rendered', async () => {
+  const db = createDb();
+  const repo = new DocumentExportRepository(db, 'fixture-key');
+  const input = {
+    templateName: 'synthetic', brandTitle: 'Example', pdfProfile: 'PDF/A-2b',
+    sections: [{ heading: 'A', body: 'Source only' }],
+  };
+  const { record } = await repo.create('tenant', input);
+  assert.equal(record.status, 'queued');
+  assert.equal(record.artifactKind, 'html+ast');
+  assert.equal(record.pdfReady, false);
+  assert.equal(validateUpdateDocumentExportInput({ expectedVersion: 1, status: 'rendered' }).ok, false);
+  await assert.rejects(() => repo.update('tenant', record.id, {
+    expectedVersion: 1, status: 'rendered',
+  }), /queued or archived/);
+  // Legacy metadata says rendered, but no PDF bytes have ever been stored by this adapter.
+  await db.prepare("UPDATE f24_document_export_jobs SET status = 'rendered' WHERE id = ?").bind(record.id).run();
+  assert.equal((await repo.getById('tenant', record.id)).status, 'queued');
+  const revised = await repo.update('tenant', record.id, { expectedVersion: 1, brandTitle: 'Revised' });
+  assert.equal(revised.status, 'queued');
+  assert.equal(revised.pdfReady, false);
+  assert.equal((await repo.list('tenant'))[0].pdfReady, false);
+  await assert.rejects(() => repo.create('tenant', { ...input, sections: Array.from({ length: 5 }, () => ({
+    heading: 'B', body: 'বাংলা'.repeat(3800),
+  })) }), /256 KiB/);
+  assert.equal((await repo.list('tenant')).length, 1);
+  assert.equal(await repo.countUsageEvents('tenant'), 2);
 });

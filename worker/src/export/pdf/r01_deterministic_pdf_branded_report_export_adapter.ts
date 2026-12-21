@@ -1,3 +1,7 @@
+import {
+  validateCreateDocumentExportInput,
+  validateUpdateDocumentExportInput,
+} from './r01_deterministic_pdf_branded_report_export_schema.ts';
 import type {
   CreateDocumentExportInput,
   DocumentExportRecord,
@@ -170,11 +174,13 @@ function mapRow(row: DocumentExportRow): DocumentExportRecord {
     templateName: row.template_name,
     brandTitle: row.brand_title,
     pdfProfile: row.pdf_profile as PdfProfile,
+    artifactKind: 'html+ast',
+    pdfReady: false,
     serializedHtml: row.serialized_html,
     astManifestJson: row.ast_manifest_json,
     outputSha256: row.output_sha256,
     renderDurationMs: row.render_duration_ms,
-    status: row.status as ExportJobStatus,
+    status: row.status === 'archived' ? 'archived' : 'queued',
     auditChecksum: row.audit_checksum,
     exportHmac: row.export_hmac,
     version: row.version,
@@ -236,6 +242,9 @@ export class DocumentExportRepository {
     input: CreateDocumentExportInput,
     idempotencyKey?: string,
   ): Promise<{ record: DocumentExportRecord; replayed: boolean; latencyMs: number }> {
+    const validated = validateCreateDocumentExportInput(input);
+    if (!validated.ok) throw new TypeError(validated.message);
+    input = validated.value;
     const startedAt = Date.now();
     const normKey =
       idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
@@ -272,7 +281,7 @@ export class DocumentExportRepository {
 
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
-    const status: ExportJobStatus = 'rendered';
+    const status: ExportJobStatus = 'queued';
     const canonical = JSON.stringify({
       id,
       tenantId,
@@ -323,6 +332,8 @@ export class DocumentExportRepository {
         templateName: input.templateName,
         brandTitle: input.brandTitle,
         pdfProfile: input.pdfProfile,
+        artifactKind: 'html+ast',
+        pdfReady: false,
         serializedHtml,
         astManifestJson,
         outputSha256,
@@ -376,6 +387,10 @@ export class DocumentExportRepository {
         `Version conflict for '${id}': expected ${input.expectedVersion}, actual ${existing.version}.`,
       );
     }
+
+    const validated = validateUpdateDocumentExportInput(input);
+    if (!validated.ok) throw new TypeError(validated.message);
+    input = validated.value;
 
     const nextBrandTitle = input.brandTitle ?? existing.brandTitle;
     const nextPdfProfile = input.pdfProfile ?? existing.pdfProfile;
