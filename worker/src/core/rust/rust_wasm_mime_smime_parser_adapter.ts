@@ -254,6 +254,7 @@ export interface MimeParserRepoOptions {
   requireDurableStorage?: boolean;
   db?: D1Database;
   sealSecret?: string;
+  parseHeaders?: (rawMime: string) => Promise<{ subject: string; sender: string }>;
   nowFn?: () => Date;
 }
 
@@ -262,6 +263,7 @@ export class MimeSmimeParserRepository {
   private readonly sealSecret: string;
   private readonly nowFn: () => Date;
   private readonly requireDurableStorage: boolean;
+  private readonly parseHeaders?: MimeParserRepoOptions['parseHeaders'];
 
   // Strictly tenant-scoped maps (pure unit-test / degraded fallback): key = `${tenantId}::${id}`
   private readonly jobsByCompositeKey = new Map<string, MimeParseJobRecord>();
@@ -273,6 +275,7 @@ export class MimeSmimeParserRepository {
 
   constructor(options: MimeParserRepoOptions = {}) {
     this.db = options.db;
+    this.parseHeaders = options.parseHeaders;
     this.requireDurableStorage = options.requireDurableStorage ?? false;
     if (this.requireDurableStorage && !this.db) this.storageFailure();
     if (options.sealSecret !== undefined) {
@@ -596,6 +599,10 @@ export class MimeSmimeParserRepository {
         parts: parts.map((p) => ({ ...p })),
         smime: { ...smime },
       });
+    }
+
+    if (this.parseHeaders) {
+      ({ subject, sender } = await this.parseHeaders(input.rawMime));
     }
 
     const nowIso = this.nowFn().toISOString();

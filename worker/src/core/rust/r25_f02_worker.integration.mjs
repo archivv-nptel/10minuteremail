@@ -101,4 +101,20 @@ test('bundled Worker gates MIME parsing and persists authenticated jobs', async 
   assert.match(observed, /"revisions":1/);
   assert.match(observed, /event: done/);
   assert.doesNotMatch(observed, /fixture@example|rawMime|target_pool/);
+
+  const noWasm = await send(jobs, { headers }, { ...env, REQUIRE_R25_F02_MIME_WASM: 'true' });
+  assert.equal(noWasm.status, 503);
+  const brokenWasm = { fetch: async () => new Response(null, { status: 503 }) };
+  const wasmPost = { ...post, headers: { ...headers, 'Idempotency-Key': 'wasm-integration' },
+    body: JSON.stringify({ rawMime: 'From: Alice <alice@example.test>\r\nSubject: =?UTF-8?B?Q2Fmw6k=?=\r\n\r\nhello' }) };
+  assert.equal((await send(parse, wasmPost, { ...env, R25_F02_MIME_WASM: brokenWasm })).status, 503);
+  if (processEnv.TEST_FORK_MIME_WASM === '1') {
+    const generated = await import('../../../../mail-parser-wasm/web/mail_parser_wasm.js');
+    const { headerSummaryHandler } = await import('../../../../mail-parser-wasm/worker/header-summary.js');
+    generated.initSync({ module: readFileSync(new URL('../../../../mail-parser-wasm/web/mail_parser_wasm_bg.wasm', import.meta.url)) });
+    const response = await send(parse, wasmPost, { ...env, REQUIRE_R25_F02_MIME_WASM: 'true',
+      R25_F02_MIME_WASM: { fetch: headerSummaryHandler(generated.parse_message) } });
+    assert.equal(response.status, 201);
+    assert.equal((await response.json()).job.subject, 'Café');
+  }
 });

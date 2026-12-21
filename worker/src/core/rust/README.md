@@ -25,3 +25,18 @@ viewers. It sends tenant-scoped aggregate progress, another progress event
 if persisted counts or revisions change, and then a done event. It does not
 send record identifiers, mail content, or routing rules. It is not a durable
 background-job queue.
+
+Optional Rust header parsing uses a private Worker service binding, not a public
+HTTP service. Build the fork with `wasm-pack build --out-dir web --target web
+--release --locked` inside `mail-parser-wasm/`; the adjacent
+`worker/wrangler.header-summary.toml` is the sidecar config. Bind its service
+as `R25_F02_MIME_WASM` on the main Worker configuration and set
+`REQUIRE_R25_F02_MIME_WASM=true` to require it. A configured but unavailable
+sidecar fails closed (503). Without a binding, the existing TypeScript header
+parser is unchanged. Part extraction, S/MIME and certificate validation are
+not replaced by this option. The sidecar receives input MIME only over the
+private binding and returns bounded subject and sender metadata.
+
+Run `node --test worker/header-summary.test.mjs` in `mail-parser-wasm/`
+after generating the binary. For the main Worker integration, set
+`TEST_FORK_MIME_WASM=1` in addition to `WORKER_BUNDLE`.

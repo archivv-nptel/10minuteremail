@@ -4,6 +4,7 @@
  */
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
+import { boundMimeHeaderParser, type MimeParserBinding } from './mime_wasm_binding.ts';
 import { bodyLimit } from 'hono/body-limit';
 import type { ProdAuthConfig } from '../../auth/prod_auth_guard.ts';
 import { requireAuthenticatedPrincipal } from '../../auth/prod_auth_guard.ts';
@@ -284,6 +285,8 @@ interface MimeWorkerBindings {
   ENABLE_R25_F02_MIME?: string;
   PROD_AUTH_SIGNING_SECRET?: string;
   R25_F02_MIME_AUDIT_SECRET?: string;
+  R25_F02_MIME_WASM?: MimeParserBinding;
+  REQUIRE_R25_F02_MIME_WASM?: string;
 }
 
 export async function serveConfiguredMimeParser(c: Context): Promise<Response> {
@@ -299,9 +302,15 @@ export async function serveConfiguredMimeParser(c: Context): Promise<Response> {
       code: 'MIME_NOT_CONFIGURED', message: 'MIME parser configuration is incomplete.',
     } }, 503);
   }
+  if (env.REQUIRE_R25_F02_MIME_WASM === 'true' && !env.R25_F02_MIME_WASM) {
+    return c.json({ ok: false, error: {
+      code: 'MIME_WASM_UNAVAILABLE', message: 'The Rust MIME parser is not configured.',
+    } }, 503);
+  }
   const api = createMimeSmimeParserApp({
     repository: new MimeSmimeParserRepository({
       db: env.DB, sealSecret: env.R25_F02_MIME_AUDIT_SECRET, requireDurableStorage: true,
+      parseHeaders: env.R25_F02_MIME_WASM ? boundMimeHeaderParser(env.R25_F02_MIME_WASM) : undefined,
     }),
     authConfig: { signingSecret: env.PROD_AUTH_SIGNING_SECRET },
     preAuthenticate: true,
