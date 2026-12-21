@@ -3,7 +3,7 @@
  *
  * Implements:
  * - Deterministic streaming multipart MIME parser (base64, quoted-printable, nested boundaries)
- * - Real WebCrypto SHA-256 part digests & HMAC-SHA256 S/MIME / audit seal verification
+ * - Real WebCrypto SHA-256 part digests & HMAC-SHA256 audit sealing
  * - Cloudflare D1 persistence with per-tenant isolated degraded-mode fallback (Set<string>)
  * - Optimistic concurrency control (expectedVersion -> 409 Conflict)
  * - Cascading delete of jobs + parts + cache entries (prevents resurrection)
@@ -13,7 +13,6 @@
  * Part of #1 (R25-F02)
  */
 import {
-  constantTimeEqualStrings,
   sha256Hex,
 } from '../../auth/prod_auth_guard.ts';
 import type {
@@ -203,15 +202,19 @@ async function extractPartsRecursive(
   return { subject, sender, contentType };
 }
 
+function unverifiedSmime(signed: boolean): SmimeVerificationSummary {
+  return {
+    signed,
+    verified: false,
+    algorithm: signed ? 'PKCS7' : null,
+    signerHint: null,
+    reason: signed ? 'detached_signature_unverified' : 'unsigned_message',
+  };
+}
+
 function hydrateJobFromD1Row(row: D1MimeJobRow): MimeParseJobRecord {
   let parts: ParsedMimePart[] = [];
-  let smime: SmimeVerificationSummary = {
-    signed: row.smime_signed === 1,
-    verified: row.smime_verified === 1,
-    algorithm: null,
-    signerHint: null,
-    reason: row.smime_signed === 1 ? 'detached_signature_unverified' : 'unsigned_message',
-  };
+  let signed = row.smime_signed === 1;
   try {
     const parsed = JSON.parse(row.parsed_summary_json) as {
       parts?: ParsedMimePart[];
@@ -220,12 +223,12 @@ function hydrateJobFromD1Row(row: D1MimeJobRow): MimeParseJobRecord {
     if (Array.isArray(parsed.parts)) {
       parts = parsed.parts;
     }
-    if (parsed.smime && typeof parsed.smime === 'object') {
-      smime = parsed.smime;
-    }
+    // Older builds recorded an app-specific HMAC as an S/MIME signature.
+    if (parsed.smime?.algorithm === 'HMAC-SHA256') signed = false;
   } catch {
     // Keep safe defaults when summary JSON is empty or malformed
   }
+  const smime = unverifiedSmime(signed);
   return {
     id: row.id,
     tenantId: row.tenant_id,
@@ -558,7 +561,7 @@ export class MimeSmimeParserRepository {
     let smime: SmimeVerificationSummary;
     let cacheHit = false;
 
-    if (cached && !input.smimeDetachedHmacHex) {
+    if (cached) {
       const { headers } = splitHeadersAndBody(input.rawMime);
       subject = headers.get('subject') ?? '';
       sender = headers.get('from') ?? '';
@@ -572,42 +575,8 @@ export class MimeSmimeParserRepository {
 
       const isSigned =
         extracted.contentType.toLowerCase().includes('multipart/signed') ||
-        parts.some((p) => p.contentType.includes('pkcs7-signature')) ||
-        Boolean(input.smimeDetachedHmacHex);
-
-      if (!isSigned) {
-        smime = {
-          signed: false,
-          verified: false,
-          algorithm: null,
-          signerHint: null,
-          reason: 'unsigned_message',
-        };
-      } else if (input.smimeDetachedHmacHex) {
-        const expected = await computeHmacSha256Hex(
-          this.sealSecret,
-          `${tenantId}:${contentSha256}`,
-        );
-        const verified = constantTimeEqualStrings(
-          input.smimeDetachedHmacHex,
-          expected,
-        );
-        smime = {
-          signed: true,
-          verified,
-          algorithm: 'HMAC-SHA256',
-          signerHint: sender || 'unknown',
-          reason: verified ? 'signature_valid' : 'signature_mismatch',
-        };
-      } else {
-        smime = {
-          signed: true,
-          verified: false,
-          algorithm: 'PKCS7',
-          signerHint: sender || 'unknown',
-          reason: 'detached_signature_unverified',
-        };
-      }
+        parts.some((p) => p.contentType.includes('pkcs7-signature'));
+      smime = unverifiedSmime(isSigned);
 
       this.deterministicCache.set(cacheKey, {
         parts: parts.map((p) => ({ ...p })),

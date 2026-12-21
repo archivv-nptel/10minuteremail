@@ -4,11 +4,9 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   PROD_AUTH_ERROR_CODES,
-  sha256Hex,
   signProdAuthToken,
 } from '../../auth/prod_auth_guard.ts';
 import {
-  computeHmacSha256Hex,
   MimeSmimeParserRepository,
 } from './rust_wasm_mime_smime_parser_adapter.ts';
 import { createSqliteD1Database } from '../test_d1_helper.mjs';
@@ -146,6 +144,30 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
     assert.equal(after.usage.totalParsedMessages, 1);
   });
 
+  it('marks signed MIME unverified and does not trust historical HMAC flags', async () => {
+    const db = withSqliteBatch(createSqliteD1Database());
+    db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
+    const makeRepo = () => new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
+    const tenant = 'tenant-signature';
+    const rawMime = [
+      'From: billing@example.com',
+      'MIME-Version: 1.0',
+      'Content-Type: multipart/signed; protocol="application/pkcs7-signature"; boundary="signed"',
+      '', '--signed', 'Content-Type: text/plain', '', 'Signed fixture text',
+      '--signed', 'Content-Type: application/pkcs7-signature', '', 'fixture', '--signed--',
+    ].join('\r\n');
+    const { job } = await makeRepo().parseAndStore(tenant, { idempotencyKey: 'signed-message', rawMime });
+    assert.equal(job.smime.signed, true);
+    assert.equal(job.smime.verified, false);
+    assert.equal(job.smime.signerHint, null);
+    await db.prepare('UPDATE prod_r25_f02_mime_jobs SET smime_verified = 1, parsed_summary_json = ? WHERE tenant_id = ? AND id = ?')
+      .bind(JSON.stringify({ parts: job.parts, smime: { signed: true, verified: true, algorithm: 'HMAC-SHA256', signerHint: 'untrusted' } }), tenant, job.id).run();
+    const stored = await makeRepo().getJob(tenant, job.id);
+    assert.equal(stored.smime.verified, false);
+    assert.equal(stored.smime.signed, false);
+    assert.equal(stored.smime.signerHint, null);
+  });
+
   it('reports healthy D1 only when the tenant storage query succeeds', async () => {
     const db = createSqliteD1Database();
     const repo = new MimeSmimeParserRepository({ db, sealSecret: SEAL_SECRET });
@@ -171,7 +193,7 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
     assert.equal((await check('tenant-b')).status, 'healthy');
   });
 
-  it('parses multipart MIME, verifies HMAC-SHA256 S/MIME seal, replays idempotency key, and enforces optimistic updates', async () => {
+  it('parses unsigned multipart MIME, replays idempotency key, and enforces optimistic updates', async () => {
     const repo = new MimeSmimeParserRepository({ sealSecret: SEAL_SECRET });
     const app = createMimeSmimeParserApp({
       repository: repo,
@@ -187,12 +209,6 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
       AUTH_SECRET,
     );
 
-    const contentSha = await sha256Hex(SAMPLE_MULTIPART_MIME);
-    const validSmimeHmac = await computeHmacSha256Hex(
-      SEAL_SECRET,
-      `tenant-a:${contentSha}`,
-    );
-
     const createRes = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
       method: 'POST',
       headers: {
@@ -202,7 +218,6 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
       body: JSON.stringify({
         idempotencyKey: 'idem-mime-001',
         rawMime: SAMPLE_MULTIPART_MIME,
-        smimeDetachedHmacHex: validSmimeHmac,
       }),
     });
     assert.equal(createRes.status, 201);
@@ -211,8 +226,8 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
     assert.equal(created.replayed, false);
     assert.equal(created.job.partCount, 2);
     assert.equal(created.job.attachmentCount, 1);
-    assert.equal(created.job.smime.signed, true);
-    assert.equal(created.job.smime.verified, true);
+    assert.equal(created.job.smime.signed, false);
+    assert.equal(created.job.smime.verified, false);
     assert.equal(created.job.version, 1);
     assert.match(created.job.auditChecksum, /^[a-f0-9]{64}$/);
 
@@ -343,7 +358,7 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
       PROD_AUTH_ERROR_CODES.TENANT_HEADER_MISMATCH,
     );
 
-    // Tampered S/MIME signature is detected (verified=false)
+    // App-specific HMAC fields cannot be submitted as S/MIME proof.
     const tamperRes = await app.request(`${R25_F02_ROUTE_BASE}/parse`, {
       method: 'POST',
       headers: {
@@ -356,8 +371,8 @@ describe('R25-F02 Rust WASM MIME & S/MIME Parser v2 (4-Layer Production Suite)',
         smimeDetachedHmacHex: '0'.repeat(64),
       }),
     });
-    assert.equal(tamperRes.status, 201);
-    assert.equal((await tamperRes.json()).job.smime.verified, false);
+    assert.equal(tamperRes.status, 400);
+    assert.equal((await tamperRes.json()).error.code, 'OWN18_UNSUPPORTED_SIGNATURE_INPUT');
 
     // Without a D1 binding neither tenant can be reported as durable.
     repo.setTenantDegraded('tenant-a', true);

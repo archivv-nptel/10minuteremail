@@ -59,7 +59,6 @@ export interface MimeUsageRecord {
 export interface ParseMimeInput {
   idempotencyKey: string;
   rawMime: string;
-  smimeDetachedHmacHex?: string;
 }
 
 export interface UpdateMimeJobInput {
@@ -107,18 +106,18 @@ export function validateParseMimeInput(input: unknown): ValidationOutcome<ParseM
       message: `rawMime exceeds max ceiling of ${String(R25_F02_MAX_RAW_MIME_BYTES)} bytes.`,
     };
   }
-  const smimeDetachedHmacHex =
-    typeof obj.smimeDetachedHmacHex === 'string' &&
-    obj.smimeDetachedHmacHex.trim().length > 0
-      ? obj.smimeDetachedHmacHex.trim().toLowerCase()
-      : undefined;
+  if (Object.hasOwn(obj, 'smimeDetachedHmacHex')) {
+    return {
+      ok: false, code: 'OWN18_UNSUPPORTED_SIGNATURE_INPUT',
+      message: 'Detached HMAC input does not verify S/MIME.',
+    };
+  }
 
   return {
     ok: true,
     value: {
       idempotencyKey,
       rawMime,
-      smimeDetachedHmacHex,
     },
   };
 }
