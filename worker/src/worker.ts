@@ -8,6 +8,7 @@ import { api as openAuthApi } from './open_api/auth';
 import { api as mailsApi } from './mails_api'
 import { api as userApi } from './user_api';
 import { api as adminApi } from './admin_api';
+import { R25_F10_ROUTE_BASE, serveAiRouterPreview } from './ai/router/r38_unified_ai_router_dlp_guardrails_http';
 import { api as apiSendMail } from './mails_api/send_mail_api'
 import { api as telegramApi } from './telegram_api'
 import { api as redeemApi } from './redeem_api'
@@ -175,6 +176,8 @@ app.use('/api/*', async (c, next) => {
 		await next();
 		return;
 	}
+
+	if (c.req.path.startsWith(`${R25_F10_ROUTE_BASE}/`)) return serveAiRouterPreview(c);
 
 	try {
 		return await addressJwtAuth(c, next);

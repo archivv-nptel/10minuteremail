@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
 
 import {
   AiRouterConflictError,
@@ -13,102 +15,64 @@ import {
   validateUpdateAiTraceInput,
 } from './r38_unified_ai_router_dlp_guardrails_schema.ts';
 
-function createF10MockD1() {
-  const traces = new Map();
-  const ledger = [];
-
+// Run the repository SQL against SQLite, with D1-style ordered transactional batches.
+function createTestD1(context) {
+  const db = new DatabaseSync(':memory:');
+  context.after(() => db.close());
+  db.exec(readFileSync(new URL('../../../../db/schema.sql', import.meta.url), 'utf8'));
   return {
-    traces,
-    ledger,
+    exec: (sql) => db.exec(sql),
+    count: (table) => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n,
     prepare(sql) {
-      let params = [];
-      const stmt = {
-        bind(...args) {
-          params = args;
-          return stmt;
+      const stmt = db.prepare(sql);
+      let args = {};
+      return {
+        bind(...values) {
+          args = Object.fromEntries(values.map((value, index) => [`?${index + 1}`, value]));
+          return this;
         },
-        async first() {
-          const s = sql.toLowerCase();
-          if (s.includes('idempotency_key = ?2')) {
-            for (const r of traces.values()) {
-              if (r.tenant_id === params[0] && r.idempotency_key === params[1] && !r.deleted_at) {
-                return { ...r };
-              }
-            }
-            return null;
-          }
-          if (s.includes('where id = ?1 and tenant_id = ?2')) {
-            const r = traces.get(params[0]);
-            return r && r.tenant_id === params[1] && !r.deleted_at ? { ...r } : null;
-          }
-          return null;
-        },
-        async all() {
-          const rows = [...traces.values()]
-            .filter((r) => r.tenant_id === params[0] && !r.deleted_at)
-            .slice(0, params[1] ?? 50);
-          return { results: rows, success: true, meta: { changes: 0 } };
-        },
-        async run() {
-          const s = sql.toLowerCase();
-          if (s.includes('insert into f10_ai_routing_traces')) {
-            traces.set(params[0], {
-              id: params[0],
-              tenant_id: params[1],
-              idempotency_key: params[2],
-              task_type: params[3],
-              selected_model: params[4],
-              fallback_used: params[5],
-              estimated_cost_usd: params[6],
-              estimated_latency_ms: params[7],
-              quality_score: params[8],
-              dlp_findings_json: params[9],
-              redacted_prompt: params[10],
-              redaction_sha256: params[11],
-              status: params[12],
-              audit_checksum: params[13],
-              trace_hmac: params[14],
-              version: 1,
-              created_at: params[15],
-              updated_at: params[15],
-              deleted_at: null,
-            });
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (s.includes('insert into f10_ai_dlp_usage_ledger')) {
-            ledger.push({ id: params[0], tenant_id: params[1], trace_id: params[2], action: params[3] });
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (s.includes('set status = ?1')) {
-            const r = traces.get(params[5]);
-            if (!r || r.tenant_id !== params[6] || r.version !== params[7] || r.deleted_at) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            r.status = params[0];
-            r.audit_checksum = params[1];
-            r.trace_hmac = params[2];
-            r.version = params[3];
-            r.updated_at = params[4];
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (s.includes('set deleted_at = ?1')) {
-            const r = traces.get(params[1]);
-            if (!r || r.tenant_id !== params[2] || r.deleted_at) {
-              return { success: true, meta: { changes: 0 } };
-            }
-            r.deleted_at = params[0];
-            r.updated_at = params[0];
-            return { success: true, meta: { changes: 1 } };
-          }
-          return { success: true, meta: { changes: 0 } };
-        },
+        async first() { return stmt.get(args) ?? null; },
+        async all() { return { success: true, results: stmt.all(args) }; },
+        run() { return { success: true, meta: { changes: Number(stmt.run(args).changes) } }; },
       };
-      return stmt;
+    },
+    async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((stmt) => stmt.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
   };
 }
 
 describe('R25-F10: R38 Unified AI Router & DLP Guardrails', () => {
+  it('requires an independent key and keeps even unrecognized text out of durable traces', async (t) => {
+    const db = createTestD1(t);
+    assert.throws(() => new AiRouterDlpRepository(db, '  '), /required/);
+    const repo = new AiRouterDlpRepository(db, 'test-f10-signing-secret');
+    const valid = validateCreateAiRouteInput({ taskType: 'summarize', prompt: 'private synthetic test marker' });
+    assert.equal(valid.ok, true);
+    const repeated = await Promise.all(Array.from({ length: 6 }, () => repo.routeAndPersist('a', 'editor', valid.value, 'key')));
+    assert.ok(repeated.every((r) => r.record.id === repeated[0].record.id && r.record.redactedPrompt === ''));
+    assert.equal(db.count('f10_ai_dlp_usage_ledger'), 1);
+    assert.equal((await db.prepare("SELECT redacted_prompt FROM f10_ai_routing_traces WHERE id = ?1").bind(repeated[0].record.id).first()).redacted_prompt, '');
+    db.exec(`CREATE TRIGGER fail_trace_usage BEFORE INSERT ON f10_ai_dlp_usage_ledger
+      BEGIN SELECT RAISE(ABORT, 'fixture usage failure'); END;`);
+    await assert.rejects(repo.routeAndPersist('a', 'editor', valid.value, 'different'), /fixture usage failure/);
+    assert.equal(db.count('f10_ai_routing_traces'), 1);
+  });
+
+  it('does not substitute a model outside budgets even when simulating an outage', () => {
+    const limits = { routingPolicy: 'lowest_cost', maxCostUsd: 0.000001, maxLatencyMs: 50, promptLength: 400 };
+    assert.equal(selectParetoModel({ ...limits, simulatePrimaryOutage: false }), null);
+    assert.equal(selectParetoModel({ ...limits, simulatePrimaryOutage: true }), null);
+  });
+
   it('redacts SSN, API keys, emails, and phones with deterministic SHA-256 hash', async () => {
     const res = await redactPromptWithDlp(
       'Contact alice@example.com or 415-555-0199 with SSN 123-45-6789 and key sk-AbCdEf1234567890XYZ',
@@ -153,8 +117,8 @@ describe('R25-F10: R38 Unified AI Router & DLP Guardrails', () => {
     assert.equal(outage.selectedModel, 'r38-edge-nano-v1');
   });
 
-  it('persists traces to D1, replays idempotency, enforces 409 lock, tenant isolation & immutable ledger', async () => {
-    const db = createF10MockD1();
+  it('persists traces to D1, replays idempotency, enforces 409 lock, tenant isolation & immutable ledger', async (t) => {
+    const db = createTestD1(t);
     const repo = new AiRouterDlpRepository(db, 'test-f10-signing-secret');
 
     const valid = validateCreateAiRouteInput({
@@ -168,6 +132,8 @@ describe('R25-F10: R38 Unified AI Router & DLP Guardrails', () => {
     const first = await repo.routeAndPersist('tenant-a', 'actor-1', valid.value, 'idem-f10-1');
     assert.equal(first.replayed, false);
     assert.equal(first.record.status, 'blocked_dlp');
+    assert.equal(first.record.selectedModel, '');
+    assert.equal(first.record.redactedPrompt, '');
     assert.equal(first.record.auditChecksum.length, 64);
     assert.equal(first.record.traceHmac.length, 64);
 
@@ -200,6 +166,6 @@ describe('R25-F10: R38 Unified AI Router & DLP Guardrails', () => {
       () => repo.deleteTrace('tenant-a', 'actor-1', first.record.id),
       AiRouterNotFoundError,
     );
-    assert.equal(db.ledger.length, 3);
+    assert.equal(db.count('f10_ai_dlp_usage_ledger'), 3);
   });
 });

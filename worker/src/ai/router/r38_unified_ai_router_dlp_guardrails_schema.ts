@@ -76,6 +76,13 @@ export function validateCreateAiRouteInput(raw: unknown): ValidationResult<Creat
     };
   }
 
+  if (obj.maxCostUsd !== undefined && (typeof obj.maxCostUsd !== 'number' || !Number.isFinite(obj.maxCostUsd))) {
+    return { ok: false, error: 'maxCostUsd must be numeric.' };
+  }
+  if (obj.maxLatencyMs !== undefined && (typeof obj.maxLatencyMs !== 'number' || !Number.isSafeInteger(obj.maxLatencyMs))) {
+    return { ok: false, error: 'maxLatencyMs must be a whole number.' };
+  }
+
   const maxCostUsd =
     typeof obj.maxCostUsd === 'number' && Number.isFinite(obj.maxCostUsd) ? obj.maxCostUsd : 0.05;
   if (maxCostUsd <= 0 || maxCostUsd > 10) {

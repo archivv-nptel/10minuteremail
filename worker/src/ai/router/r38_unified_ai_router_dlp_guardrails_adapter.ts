@@ -25,6 +25,10 @@ export class AiRouterConflictError extends Error {
   }
 }
 
+export class AiRouterBudgetError extends Error {
+  constructor() { super('No local candidate fits both requested budgets.'); }
+}
+
 export class AiRouterNotFoundError extends Error {
   readonly code = 'NOT_FOUND';
   constructor(message: string) {
@@ -158,7 +162,7 @@ async function sha256Hex(value: string): Promise<string> {
 async function hmacSha256Hex(secret: string, payload: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(secret || 'r38-fallback-ephemeral-key'),
+    encoder.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -258,39 +262,15 @@ export function selectParetoModel(input: {
   maxLatencyMs: number;
   promptLength: number;
   simulatePrimaryOutage: boolean;
-}): ParetoRouteDecision {
+}): ParetoRouteDecision | null {
   const tokenMultiplier = Math.max(0.25, input.promptLength / 4000);
   const fallback = MODEL_CATALOG.find((m) => m.isFallback) ?? MODEL_CATALOG[0];
 
-  if (input.simulatePrimaryOutage) {
-    return {
-      selectedModel: fallback.modelId,
-      provider: fallback.provider,
-      fallbackUsed: true,
-      estimatedCostUsd: Number((fallback.costPer1kUsd * tokenMultiplier).toFixed(6)),
-      estimatedLatencyMs: fallback.p99LatencyMs,
-      qualityScore: fallback.qualityScore,
-      paretoFrontierModels: [fallback.modelId],
-    };
-  }
-
-  const feasible = MODEL_CATALOG.filter(
-    (m) =>
-      m.costPer1kUsd * tokenMultiplier <= input.maxCostUsd &&
-      m.p99LatencyMs <= input.maxLatencyMs,
-  );
-
-  if (feasible.length === 0) {
-    return {
-      selectedModel: fallback.modelId,
-      provider: fallback.provider,
-      fallbackUsed: true,
-      estimatedCostUsd: Number((fallback.costPer1kUsd * tokenMultiplier).toFixed(6)),
-      estimatedLatencyMs: fallback.p99LatencyMs,
-      qualityScore: fallback.qualityScore,
-      paretoFrontierModels: [fallback.modelId],
-    };
-  }
+  const fits = (candidate: ModelCandidate) =>
+    candidate.costPer1kUsd * tokenMultiplier <= input.maxCostUsd &&
+    candidate.p99LatencyMs <= input.maxLatencyMs;
+  const feasible = input.simulatePrimaryOutage ? [fallback].filter(fits) : MODEL_CATALOG.filter(fits);
+  if (feasible.length === 0) return null;
 
   // Compute Pareto frontier (non-dominated in cost, latency, quality)
   const frontier = feasible.filter(
@@ -332,7 +312,12 @@ export function selectParetoModel(input: {
 function rowToRecord(row: TraceRow): AiRoutingTraceRecord {
   let findings: DlpFinding[] = [];
   try {
-    findings = JSON.parse(row.dlp_findings_json) as DlpFinding[];
+    const parsed: unknown = JSON.parse(row.dlp_findings_json);
+    if (Array.isArray(parsed)) {
+      findings = parsed.filter((item) => item && ['ssn', 'api_secret', 'credit_card', 'email', 'phone'].includes(item.category) &&
+        ['high', 'medium', 'low'].includes(item.severity) && Number.isSafeInteger(item.count) && item.count >= 0)
+        .map(({ category, severity, count }) => ({ category, severity, count }));
+    }
   } catch {
     findings = [];
   }
@@ -347,7 +332,7 @@ function rowToRecord(row: TraceRow): AiRoutingTraceRecord {
     estimatedLatencyMs: row.estimated_latency_ms,
     qualityScore: row.quality_score,
     dlpFindings: findings,
-    redactedPrompt: row.redacted_prompt,
+    redactedPrompt: '',
     redactionSha256: row.redaction_sha256,
     status: row.status as AiTraceStatus,
     auditChecksum: row.audit_checksum,
@@ -363,8 +348,29 @@ export class AiRouterDlpRepository {
   private readonly signingSecret: string;
 
   constructor(db: D1Database, signingSecret: string) {
+    if (typeof signingSecret !== 'string' || !signingSecret.trim()) throw new Error('Routing trace signing secret is required.');
     this.db = db;
     this.signingSecret = signingSecret;
+  }
+
+  private async findReplay(tenantId: string, key: string, start: number) {
+    const row = await this.db.prepare(
+      `SELECT * FROM f10_ai_routing_traces WHERE tenant_id = ?1 AND idempotency_key = ?2 LIMIT 1`,
+    ).bind(tenantId, key).first<TraceRow>();
+    if (row?.deleted_at) throw new AiRouterConflictError('Idempotency key belongs to a deleted trace.');
+    return row ? { record: rowToRecord(row), replayed: true, latencyMs: Math.max(1, Date.now() - start) } : null;
+  }
+
+  private async mutate(statement: D1PreparedStatement, tenantId: string, id: string, action: string,
+    redactions: number, latencyMs: number, timestamp: string): Promise<boolean> {
+    const audit = this.db.prepare(
+      `INSERT INTO f10_ai_dlp_usage_ledger (id, tenant_id, trace_id, action, dlp_redactions, latency_ms, created_at)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE changes() = 1`,
+    ).bind(`f10_ldg_${crypto.randomUUID()}`, tenantId, id, action, redactions, latencyMs, timestamp);
+    const [written, logged] = await this.db.batch([statement, audit]);
+    if (!written?.success || !logged?.success || ![0, 1].includes(written.meta.changes) ||
+        written.meta.changes !== logged.meta.changes) throw new Error('Routing storage returned an unexpected result.');
+    return written.meta.changes === 1;
   }
 
   async routeAndPersist(
@@ -377,51 +383,36 @@ export class AiRouterDlpRepository {
     const cleanKey = idempotencyKey?.trim() || null;
 
     if (cleanKey) {
-      const existing = await this.db
-        .prepare(
-          `SELECT * FROM f10_ai_routing_traces
-           WHERE tenant_id = ?1 AND idempotency_key = ?2 AND deleted_at IS NULL
-           LIMIT 1`,
-        )
-        .bind(tenantId, cleanKey)
-        .first<TraceRow>();
-      if (existing) {
-        return {
-          record: rowToRecord(existing),
-          replayed: true,
-          latencyMs: Math.max(1, Date.now() - startMs),
-        };
-      }
+      const previous = await this.findReplay(tenantId, cleanKey, startMs);
+      if (previous) return previous;
     }
 
     const dlp = await redactPromptWithDlp(input.prompt);
-    const route = selectParetoModel({
+    const route = dlp.hasHighRisk ? null : selectParetoModel({
       routingPolicy: input.routingPolicy,
       maxCostUsd: input.maxCostUsd,
       maxLatencyMs: input.maxLatencyMs,
       promptLength: dlp.redactedPrompt.length,
       simulatePrimaryOutage: input.simulatePrimaryOutage,
     });
+    if (!route && !dlp.hasHighRisk) throw new AiRouterBudgetError();
 
-    const status: AiTraceStatus =
-      input.blockOnHighRiskDlp && dlp.hasHighRisk
-        ? 'blocked_dlp'
-        : route.fallbackUsed
-          ? 'degraded_fallback'
-          : 'completed';
+    const status: AiTraceStatus = dlp.hasHighRisk ? 'blocked_dlp' : route?.fallbackUsed ? 'degraded_fallback' : 'completed';
+    const selectedModel = route?.selectedModel ?? '';
+    const metadataDigest = await sha256Hex(JSON.stringify(dlp.findings));
 
     const nowIso = new Date().toISOString();
     const id = `f10_${crypto.randomUUID()}`;
     const findingsJson = JSON.stringify(dlp.findings);
     const auditChecksum = await sha256Hex(
-      `${id}|${tenantId}|${actorId}|${input.taskType}|${route.selectedModel}|${status}|${dlp.redactionSha256}|v1`,
+      `${id}|${tenantId}|${actorId}|${input.taskType}|${selectedModel}|${status}|${metadataDigest}|v1`,
     );
     const traceHmac = await hmacSha256Hex(
       this.signingSecret,
       `${id}|${tenantId}|${auditChecksum}`,
     );
 
-    await this.db
+    const insert = this.db
       .prepare(
         `INSERT INTO f10_ai_routing_traces (
           id, tenant_id, idempotency_key, task_type, selected_model, fallback_used,
@@ -435,38 +426,32 @@ export class AiRouterDlpRepository {
         tenantId,
         cleanKey,
         input.taskType,
-        route.selectedModel,
-        route.fallbackUsed ? 1 : 0,
-        route.estimatedCostUsd,
-        route.estimatedLatencyMs,
-        route.qualityScore,
+        selectedModel,
+        route?.fallbackUsed ? 1 : 0,
+        route?.estimatedCostUsd ?? 0,
+        route?.estimatedLatencyMs ?? 0,
+        route?.qualityScore ?? 0,
         findingsJson,
-        dlp.redactedPrompt,
-        dlp.redactionSha256,
+        '',
+        metadataDigest,
         status,
         auditChecksum,
         traceHmac,
         nowIso,
-      )
-      .run();
+      );
 
     const latencyMs = Math.max(1, Date.now() - startMs);
-    await this.db
-      .prepare(
-        `INSERT INTO f10_ai_dlp_usage_ledger (
-          id, tenant_id, trace_id, action, dlp_redactions, latency_ms, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      )
-      .bind(
-        `f10_ldg_${crypto.randomUUID()}`,
-        tenantId,
-        id,
-        `route:${status}`,
-        dlp.totalRedactions,
-        latencyMs,
-        nowIso,
-      )
-      .run();
+    try {
+      if (!await this.mutate(insert, tenantId, id, `route:${status}`, dlp.totalRedactions, latencyMs, nowIso)) {
+        throw new Error('Routing trace was not stored.');
+      }
+    } catch (err) {
+      if (cleanKey) {
+        const previous = await this.findReplay(tenantId, cleanKey, startMs);
+        if (previous) return previous;
+      }
+      throw err;
+    }
 
     return {
       record: {
@@ -474,14 +459,14 @@ export class AiRouterDlpRepository {
         tenantId,
         idempotencyKey: cleanKey,
         taskType: input.taskType,
-        selectedModel: route.selectedModel,
-        fallbackUsed: route.fallbackUsed,
-        estimatedCostUsd: route.estimatedCostUsd,
-        estimatedLatencyMs: route.estimatedLatencyMs,
-        qualityScore: route.qualityScore,
+        selectedModel: selectedModel,
+        fallbackUsed: route?.fallbackUsed ?? false,
+        estimatedCostUsd: route?.estimatedCostUsd ?? 0,
+        estimatedLatencyMs: route?.estimatedLatencyMs ?? 0,
+        qualityScore: route?.qualityScore ?? 0,
         dlpFindings: dlp.findings,
-        redactedPrompt: dlp.redactedPrompt,
-        redactionSha256: dlp.redactionSha256,
+        redactedPrompt: '',
+        redactionSha256: metadataDigest,
         status,
         auditChecksum,
         traceHmac,
@@ -537,6 +522,9 @@ export class AiRouterDlpRepository {
       );
     }
 
+    if (input.routingPolicy || (input.status && input.status !== 'archived')) {
+      throw new AiRouterConflictError('Saved decisions may only be archived, not rewritten.');
+    }
     const nextStatus = input.status ?? existing.status;
     const nextVersion = existing.version + 1;
     const nowIso = new Date().toISOString();
@@ -548,33 +536,17 @@ export class AiRouterDlpRepository {
       `${existing.id}|${tenantId}|${nextChecksum}`,
     );
 
-    const updateRes = await this.db
+    const update = this.db
       .prepare(
         `UPDATE f10_ai_routing_traces
-         SET status = ?1, audit_checksum = ?2, trace_hmac = ?3, version = ?4, updated_at = ?5
+         SET status = ?1, audit_checksum = ?2, trace_hmac = ?3, version = ?4, updated_at = ?5, redacted_prompt = ''
          WHERE id = ?6 AND tenant_id = ?7 AND version = ?8 AND deleted_at IS NULL`,
       )
-      .bind(nextStatus, nextChecksum, nextHmac, nextVersion, nowIso, id, tenantId, input.expectedVersion)
-      .run();
+      .bind(nextStatus, nextChecksum, nextHmac, nextVersion, nowIso, id, tenantId, input.expectedVersion);
 
-    if ((updateRes.meta?.changes ?? 0) === 0) {
+    if (!await this.mutate(update, tenantId, id, 'update', 0, Math.max(1, Date.now() - startMs), nowIso)) {
       throw new AiRouterConflictError('Concurrent update detected on AI routing trace.');
     }
-
-    await this.db
-      .prepare(
-        `INSERT INTO f10_ai_dlp_usage_ledger (
-          id, tenant_id, trace_id, action, dlp_redactions, latency_ms, created_at
-        ) VALUES (?1, ?2, ?3, 'update', 0, ?4, ?5)`,
-      )
-      .bind(
-        `f10_ldg_${crypto.randomUUID()}`,
-        tenantId,
-        id,
-        Math.max(1, Date.now() - startMs),
-        nowIso,
-      )
-      .run();
 
     return {
       ...existing,
@@ -586,36 +558,15 @@ export class AiRouterDlpRepository {
     };
   }
 
-  async deleteTrace(tenantId: string, actorId: string, id: string): Promise<void> {
+  async deleteTrace(tenantId: string, _actorId: string, id: string): Promise<void> {
     const startMs = Date.now();
     const nowIso = new Date().toISOString();
-    const res = await this.db
-      .prepare(
-        `UPDATE f10_ai_routing_traces
-         SET deleted_at = ?1, updated_at = ?1
-         WHERE id = ?2 AND tenant_id = ?3 AND deleted_at IS NULL`,
-      )
-      .bind(nowIso, id, tenantId)
-      .run();
-
-    if ((res.meta?.changes ?? 0) === 0) {
+    const remove = this.db.prepare(
+      `UPDATE f10_ai_routing_traces SET deleted_at = ?1, updated_at = ?1, redacted_prompt = ''
+       WHERE id = ?2 AND tenant_id = ?3 AND deleted_at IS NULL`,
+    ).bind(nowIso, id, tenantId);
+    if (!await this.mutate(remove, tenantId, id, 'delete', 0, Math.max(1, Date.now() - startMs), nowIso)) {
       throw new AiRouterNotFoundError(`AI routing trace ${id} not found for tenant.`);
     }
-
-    await this.db
-      .prepare(
-        `INSERT INTO f10_ai_dlp_usage_ledger (
-          id, tenant_id, trace_id, action, dlp_redactions, latency_ms, created_at
-        ) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)`,
-      )
-      .bind(
-        `f10_ldg_${crypto.randomUUID()}`,
-        tenantId,
-        id,
-        `delete:${actorId}`,
-        Math.max(1, Date.now() - startMs),
-        nowIso,
-      )
-      .run();
   }
 }
