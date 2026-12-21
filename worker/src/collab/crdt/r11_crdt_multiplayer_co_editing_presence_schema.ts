@@ -46,6 +46,12 @@ export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: string; message: string };
 
+const MAX_REPLICAS = 128;
+const MAX_FIELDS = 128;
+const MAX_SNAPSHOT_BYTES = 128 * 1024;
+const MAX_EDITORS = 64;
+const encoder = new TextEncoder();
+
 const CRDT_STATUSES: readonly CrdtStatus[] = ['active', 'locked', 'archived'];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -63,8 +69,12 @@ function validateStateVector(
       message: `${fieldName} must be an object mapping replica IDs to non-negative integers.`,
     };
   }
-  const result: Record<string, number> = {};
-  for (const [key, val] of Object.entries(raw)) {
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_REPLICAS) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: `${fieldName} supports at most ${MAX_REPLICAS} replicas.` };
+  }
+  const pairs: [string, number][] = [];
+  for (const [key, val] of entries) {
     if (key.trim().length === 0 || key.length > 128) {
       return {
         ok: false,
@@ -72,16 +82,16 @@ function validateStateVector(
         message: `${fieldName} keys must be non-empty strings <= 128 chars.`,
       };
     }
-    if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+    if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
       return {
         ok: false,
         code: 'VALIDATION_ERROR',
-        message: `${fieldName}.${key} must be a non-negative integer.`,
+        message: `${fieldName}.${key} must be a non-negative safe integer.`,
       };
     }
-    result[key] = val;
+    pairs.push([key, val]);
   }
-  return { ok: true, value: result };
+  return { ok: true, value: Object.fromEntries(pairs) };
 }
 
 function validatePayload(
@@ -95,8 +105,13 @@ function validatePayload(
       message: `${fieldName} must be an object mapping field keys to string values.`,
     };
   }
-  const result: Record<string, string> = {};
-  for (const [key, val] of Object.entries(raw)) {
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_FIELDS) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: `${fieldName} supports at most ${MAX_FIELDS} fields.` };
+  }
+  const pairs: [string, string][] = [];
+  let serializedBytes = 2;
+  for (const [key, val] of entries) {
     if (key.trim().length === 0 || key.length > 256) {
       return {
         ok: false,
@@ -111,9 +126,16 @@ function validatePayload(
         message: `${fieldName}.${key} must be a string.`,
       };
     }
-    result[key] = val;
+    const tooLarge: ValidationResult<never> = {
+      ok: false, code: 'VALIDATION_ERROR', message: `${fieldName} must fit in 128 KiB of JSON.`,
+    };
+    if (val.length > MAX_SNAPSHOT_BYTES) return tooLarge;
+    serializedBytes += (pairs.length ? 1 : 0)
+      + encoder.encode(JSON.stringify(key) + ':' + JSON.stringify(val)).byteLength;
+    if (serializedBytes > MAX_SNAPSHOT_BYTES) return tooLarge;
+    pairs.push([key, val]);
   }
-  return { ok: true, value: result };
+  return { ok: true, value: Object.fromEntries(pairs) };
 }
 
 function validatePresenceRoster(raw: unknown): ValidationResult<PresenceEditor[]> {
@@ -124,6 +146,10 @@ function validatePresenceRoster(raw: unknown): ValidationResult<PresenceEditor[]
       message: 'presenceRoster must be an array of PresenceEditor objects.',
     };
   }
+  if (raw.length > MAX_EDITORS) {
+    return { ok: false, code: 'VALIDATION_ERROR', message: `presenceRoster supports at most ${MAX_EDITORS} editors.` };
+  }
+  const seen = new Set<string>();
   const roster: PresenceEditor[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
@@ -142,9 +168,13 @@ function validatePresenceRoster(raw: unknown): ValidationResult<PresenceEditor[]
         message: `presenceRoster[${i}].editorId must be a non-empty string <= 128 chars.`,
       };
     }
+    if (seen.has(editorId)) {
+      return { ok: false, code: 'VALIDATION_ERROR', message: 'presenceRoster must have unique editorIds.' };
+    }
+    seen.add(editorId);
     if (
       typeof item.cursorPos !== 'number' ||
-      !Number.isInteger(item.cursorPos) ||
+      !Number.isSafeInteger(item.cursorPos) ||
       item.cursorPos < 0
     ) {
       return {
@@ -154,11 +184,11 @@ function validatePresenceRoster(raw: unknown): ValidationResult<PresenceEditor[]
       };
     }
     const lastSeenAt = typeof item.lastSeenAt === 'string' ? item.lastSeenAt.trim() : '';
-    if (lastSeenAt.length === 0) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(lastSeenAt) || !Number.isFinite(Date.parse(lastSeenAt))) {
       return {
         ok: false,
         code: 'VALIDATION_ERROR',
-        message: `presenceRoster[${i}].lastSeenAt must be a non-empty timestamp string.`,
+        message: `presenceRoster[${i}].lastSeenAt must be an ISO UTC timestamp.`,
       };
     }
     roster.push({ editorId, cursorPos: item.cursorPos, lastSeenAt });
@@ -170,15 +200,12 @@ export function mergeStateVectors(
   base: Record<string, number>,
   delta: Record<string, number>,
 ): Record<string, number> {
-  const merged: Record<string, number> = {};
-  for (const [replicaId, clock] of Object.entries(base)) {
-    merged[replicaId] = clock;
-  }
+  const merged = new Map(Object.entries(base));
   for (const [replicaId, clock] of Object.entries(delta)) {
-    const prev = merged[replicaId];
-    merged[replicaId] = prev === undefined ? clock : Math.max(prev, clock);
+    const prev = merged.get(replicaId);
+    merged.set(replicaId, prev === undefined ? clock : Math.max(prev, clock));
   }
-  return merged;
+  return Object.fromEntries(merged);
 }
 
 export function validateCreateCrdtSnapshotInput(

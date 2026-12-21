@@ -1,5 +1,7 @@
 import {
   mergeStateVectors,
+  validateCreateCrdtSnapshotInput,
+  validateUpdateCrdtSnapshotInput,
   type CrdtSnapshotRecord,
   type CrdtStatus,
   type CreateCrdtSnapshotInput,
@@ -141,6 +143,9 @@ export class CrdtSnapshotRepository {
     input: CreateCrdtSnapshotInput,
     idempotencyKey?: string,
   ): Promise<{ record: CrdtSnapshotRecord; replayed: boolean; latencyMs: number }> {
+    const checked = validateCreateCrdtSnapshotInput(input);
+    if (!checked.ok) throw new TypeError(checked.message);
+    input = checked.value;
     const startedAt = Date.now();
     const normKey =
       idempotencyKey && idempotencyKey.trim().length > 0 ? idempotencyKey.trim() : null;
@@ -269,6 +274,9 @@ export class CrdtSnapshotRepository {
     id: string,
     input: UpdateCrdtSnapshotInput,
   ): Promise<CrdtSnapshotRecord> {
+    const checked = validateUpdateCrdtSnapshotInput(input);
+    if (!checked.ok) throw new TypeError(checked.message);
+    input = checked.value;
     const startedAt = Date.now();
     const existing = await this.getById(tenantId, id);
     if (!existing) {
@@ -292,6 +300,14 @@ export class CrdtSnapshotRepository {
     const nextActiveEditorCount = nextPresenceRoster.length;
     const nextPropagationP95Ms = input.propagationP95Ms ?? existing.propagationP95Ms;
     const nextStatus = input.status ?? existing.status;
+    const snapshot = validateCreateCrdtSnapshotInput({
+      documentKey: existing.documentKey,
+      stateVector: nextStateVector,
+      snapshotPayload: nextSnapshotPayload,
+      presenceRoster: nextPresenceRoster,
+      propagationP95Ms: nextPropagationP95Ms,
+    });
+    if (!snapshot.ok) throw new TypeError(snapshot.message);
     const nextVersion = existing.version + 1;
     const nowIso = new Date().toISOString();
 

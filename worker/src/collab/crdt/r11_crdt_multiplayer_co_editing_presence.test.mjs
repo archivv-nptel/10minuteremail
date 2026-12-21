@@ -187,3 +187,28 @@ describe('R25-F22 R11 CRDT Multiplayer Co-Editing & Presence', () => {
     assert.equal(await repo.countUsageEvents('tenant-b'), 0);
   });
 });
+
+it('rejects oversized merged snapshots before changing SQLite or usage', async () => {
+  const db = createDb();
+  const repo = new CrdtSnapshotRepository(db, 'local-fixture-key');
+  const vector = Object.fromEntries(Array.from({ length: 128 }, (_, n) => ['replica-' + n, 1]));
+  const { record } = await repo.create('fixture', {
+    documentKey: 'demo', stateVector: vector, snapshotPayload: { first: 'বাংলা'.repeat(5000) },
+  });
+  await assert.rejects(() => repo.update('fixture', record.id,
+    { expectedVersion: 1, deltaStateVector: { extra: 1 } }), /128 replicas/);
+  await assert.rejects(() => repo.update('fixture', record.id,
+    { expectedVersion: 1, deltaPayload: { second: 'বাংলা'.repeat(5000) } }), /128 KiB/);
+  await assert.rejects(() => repo.create('fixture', {
+    documentKey: 'invalid', stateVector: { unsafeCounter: Number.MAX_SAFE_INTEGER + 1 },
+  }), /safe integer/);
+  await assert.rejects(() => repo.update('fixture', record.id, {
+    expectedVersion: 1,
+    presenceRoster: [
+      { editorId: 'ed-1', cursorPos: 0, lastSeenAt: '2026-12-21T09:00:00Z' },
+      { editorId: ' ed-1 ', cursorPos: 1, lastSeenAt: '2026-12-21T09:00:00Z' },
+    ],
+  }), /unique editorIds/);
+  assert.deepEqual(await repo.getById('fixture', record.id), record);
+  assert.equal(await repo.countUsageEvents('fixture'), 1);
+});
