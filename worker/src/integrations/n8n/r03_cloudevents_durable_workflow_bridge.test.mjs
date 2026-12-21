@@ -466,3 +466,33 @@ it("rejects oversized or non-JSON evidence at the repository boundary before per
   );
   assert.equal(ledger().length, 1);
 });
+
+it("keeps terminal records out of the pending outbox and excludes exhausted legacy rows", async () => {
+  const { db, ledger } = createInMemoryD1();
+  const repo = new CloudEventsOutboxRepository(db, 'test-fixture-secret');
+  const input = {
+    eventType: "com.example.fixture", eventSource: "/fixture", subject: "job",
+    targetWebhookUrl: "https://example.com/fixture", payload: {}, maxAttempts: 1,
+  };
+  const { record: finished } = await repo.enqueueEvent("tenant-a", "fixture", input);
+  const { record: failed } = await repo.enqueueEvent("tenant-a", "fixture", input);
+  const { record: legacy } = await repo.enqueueEvent("tenant-a", "fixture", input);
+  const { record: other } = await repo.enqueueEvent("tenant-b", "fixture", input);
+  await repo.updateEvent("tenant-a", "fixture", finished.id, {
+    expectedVersion: 1, deliveryState: "delivered", incrementAttempt: true,
+  });
+  await repo.updateEvent("tenant-a", "fixture", failed.id, {
+    expectedVersion: 1, deliveryState: "pending", incrementAttempt: true,
+  });
+  const count = ledger().length;
+  for (const id of [finished.id, failed.id]) {
+    await assert.rejects(() => repo.updateEvent("tenant-a", "fixture", id, {
+      expectedVersion: 2, deliveryState: "pending",
+    }), CloudEventsConflictError);
+    assert.equal((await repo.getEvent("tenant-a", id)).version, 2);
+  }
+  await db.prepare("UPDATE f13_cloudevents_outbox SET attempt_count = max_attempts WHERE id = ?").bind(legacy.id).run();
+  assert.deepEqual(await repo.pollPendingOutbox("tenant-a"), []);
+  assert.deepEqual((await repo.pollPendingOutbox("tenant-b")).map((row) => row.id), [other.id]);
+  assert.equal(ledger().length, count);
+});

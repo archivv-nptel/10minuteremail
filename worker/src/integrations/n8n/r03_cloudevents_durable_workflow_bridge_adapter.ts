@@ -406,8 +406,9 @@ export class CloudEventsOutboxRepository {
         WHERE tenant_id = ?
           AND deleted_at IS NULL
           AND delivery_state = 'pending'
+          AND attempt_count < max_attempts
           AND next_attempt_at <= ?
-        ORDER BY next_attempt_at ASC, created_at ASC
+        ORDER BY next_attempt_at ASC, created_at ASC, id ASC
         LIMIT ?`,
       )
       .bind(safeTenantId, nowIso, safeLimit)
@@ -444,13 +445,19 @@ export class CloudEventsOutboxRepository {
       );
     }
 
+    if (existing.deliveryState === "delivered" || existing.deliveryState === "dead_letter") {
+      throw new CloudEventsConflictError("A terminal outbox record cannot be transitioned.");
+    }
+    if (input.incrementAttempt && existing.attemptCount >= existing.maxAttempts) {
+      throw new CloudEventsConflictError("This outbox record has exhausted its attempt budget.");
+    }
+
     const shouldIncrement = input.incrementAttempt === true;
     const nextAttemptCount = shouldIncrement
       ? existing.attemptCount + 1
       : existing.attemptCount;
 
     const nextDeliveryState: CloudEventDeliveryState =
-      shouldIncrement &&
       input.deliveryState !== "delivered" &&
       nextAttemptCount >= existing.maxAttempts
         ? "dead_letter"
