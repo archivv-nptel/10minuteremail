@@ -55,7 +55,7 @@ const FEATURE_TABS: readonly FeatureTabMeta[] = [
   { key: 'domains', code: 'R25-F01', label: 'R25-F01 Multi-Domain Router', submitLabel: 'Create Domain Route' },
   { key: 'mimeParser', code: 'R25-F02', label: 'R25-F02 MIME & S/MIME Parser', submitLabel: 'Parse MIME Payload' },
   { key: 'otpExtract', code: 'R25-F03', label: 'R25-F03 OTP & Invoice Extraction', submitLabel: 'Extract OTP / Invoice' },
-  { key: 'e2eeVault', code: 'R25-F04', label: 'R25-F04 E2EE Mailbox Vault', submitLabel: 'Seal Vault Entry' },
+  { key: 'e2eeVault', code: 'R25-F04', label: 'R25-F04 Encrypted Mailbox Vault', submitLabel: 'Seal Vault Entry' },
   { key: 'dnsAuth', code: 'R25-F05', label: 'R25-F05 DNSSEC/DKIM/DMARC Setup', submitLabel: 'Create DNS Auth Config' },
   { key: 'phishingSandbox', code: 'R25-F06', label: 'R25-F06 Phishing Edge Sandbox', submitLabel: 'Run Phishing Scan' },
   { key: 'transactionalBatch', code: 'R25-F07', label: 'R25-F07 Transactional Batch API', submitLabel: 'Queue Transactional Batch' },
@@ -2385,6 +2385,7 @@ async function handleStreamProgress(): Promise<void> {
           </template>
 
           <template v-else-if="activeTab === 'e2eeVault'">
+            <p>Vault encryption uses server-managed keys, not end-to-end encryption.</p>
             <div class="form-field">
               <label for="f04-label">Vault Label</label>
               <input id="f04-label" v-model="vaultForm.label" type="text" required placeholder="Primary Recovery Mailbox" />
