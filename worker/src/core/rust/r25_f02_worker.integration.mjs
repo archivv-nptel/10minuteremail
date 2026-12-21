@@ -47,13 +47,23 @@ test('bundled Worker gates MIME parsing and persists authenticated jobs', async 
   assert.equal((await send(jobs)).status, 401);
   const token = await signProdAuthToken({ actorId: 'worker-test', tenantId: 'tenant-a', roles: ['admin'] }, authSecret);
   const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
-  const payload = { idempotencyKey: 'bundled-mime', rawMime: 'From: billing@example.com\r\nSubject: Invoice\r\n\r\nSample body' };
-  const post = { method: 'POST', headers, body: JSON.stringify(payload) };
+  const payload = { rawMime: 'From: billing@example.com\r\nSubject: Invoice\r\n\r\nSample body' };
+  const post = {
+    method: 'POST', headers: { ...headers, 'Idempotency-Key': 'bundled-mime' }, body: JSON.stringify(payload),
+  };
+  const conflicting = await send(parse, {
+    ...post, body: JSON.stringify({ ...payload, idempotencyKey: 'different-key' }),
+  });
+  assert.equal(conflicting.status, 400);
+  assert.equal((await conflicting.json()).error.code, 'OWN18_IDEMPOTENCY_KEY_MISMATCH');
   assert.equal((await send(parse, post)).status, 503);
   db.exec(readFileSync(new URL('../../../../db/2026-12-18-prod-r25-f02-mime-smime-parser.sql', import.meta.url), 'utf8'));
   const created = await send(parse, post);
   assert.equal(created.status, 201);
   const { job } = await created.json();
+  const replay = await send(parse, post);
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).job.id, job.id);
   assert.equal(job.subject, 'Invoice');
   assert.equal(job.smime.verified, false);
   const oversized = await send(parse, { ...post, body: ' '.repeat(7 * 1024 * 1024) });

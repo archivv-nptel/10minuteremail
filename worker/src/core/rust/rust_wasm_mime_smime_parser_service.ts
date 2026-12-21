@@ -111,6 +111,17 @@ export function createMimeSmimeParserApp(options: MimeParserAppOptions = {}): Ho
     });
     if (!auth.ok) return auth.response;
 
+    const idempotencyKey = c.req.header('idempotency-key');
+    if (idempotencyKey !== undefined && rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+      const body = rawBody as Record<string, unknown>;
+      if (Object.hasOwn(body, 'idempotencyKey') && body.idempotencyKey !== idempotencyKey) {
+        return c.json({ ok: false, error: {
+          code: 'OWN18_IDEMPOTENCY_KEY_MISMATCH', message: 'Header and body idempotency keys must match.',
+        } }, 400);
+      }
+      rawBody = { ...body, idempotencyKey };
+    }
+
     const validated = validateParseMimeInput(rawBody);
     if (!validated.ok) {
       return c.json(
