@@ -202,6 +202,22 @@ async function extractPartsRecursive(
   return { subject, sender, contentType };
 }
 
+function hasSmimeSignatureHint(rawMime: string, parts: ParsedMimePart[]): boolean {
+  const { headers } = splitHeadersAndBody(rawMime);
+  const contentType = headers.get('content-type') ?? '';
+  const type = contentType.split(';', 1)[0].trim().toLowerCase();
+  if (type === 'multipart/signed') return true;
+  if (type === 'application/pkcs7-mime' || type === 'application/x-pkcs7-mime') {
+    // A MIME label is only a hint. In particular, enveloped-data is encrypted,
+    // not proof of a signature, and even signed-data must stay unverified.
+    return /;\s*smime-type\s*=\s*(?:"signed-data"|signed-data)\s*(?:;|$)/i.test(contentType);
+  }
+  return parts.some(({ contentType: partType }) => {
+    const mediaType = partType.split(';', 1)[0].trim().toLowerCase();
+    return mediaType === 'application/pkcs7-signature' || mediaType === 'application/x-pkcs7-signature';
+  });
+}
+
 function unverifiedSmime(signed: boolean): SmimeVerificationSummary {
   return {
     signed,
@@ -580,11 +596,7 @@ export class MimeSmimeParserRepository {
 
     if (this.parseHeaders) {
       ({ subject, sender, parts } = await this.parseHeaders(input.rawMime));
-      const { headers } = splitHeadersAndBody(input.rawMime);
-      smime = unverifiedSmime(
-        (headers.get('content-type') ?? '').toLowerCase().startsWith('multipart/signed') ||
-        parts.some((p) => p.contentType.includes('pkcs7-signature')),
-      );
+      smime = unverifiedSmime(hasSmimeSignatureHint(input.rawMime, parts));
     } else if (cached) {
       const { headers } = splitHeadersAndBody(input.rawMime);
       subject = headers.get('subject') ?? '';
@@ -597,10 +609,7 @@ export class MimeSmimeParserRepository {
       subject = extracted.subject;
       sender = extracted.sender;
 
-      const isSigned =
-        extracted.contentType.toLowerCase().includes('multipart/signed') ||
-        parts.some((p) => p.contentType.includes('pkcs7-signature'));
-      smime = unverifiedSmime(isSigned);
+      smime = unverifiedSmime(hasSmimeSignatureHint(input.rawMime, parts));
 
       this.deterministicCache.set(cacheKey, {
         parts: parts.map((p) => ({ ...p })),

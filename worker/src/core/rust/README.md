@@ -42,3 +42,18 @@ S/MIME certificate validation is not implemented by this option.
 Run `node --test worker/header-summary.test.mjs` in `mail-parser-wasm/`
 after generating the binary. For the main Worker integration, set
 `TEST_FORK_MIME_WASM=1` in addition to `WORKER_BUNDLE`.
+
+### Offline S/MIME acceptance reference
+
+Run `node --test --experimental-strip-types src/core/rust/smime_openssl_reference.integration.mjs` from
+`worker/` with OpenSSL 3.x. The test generates temporary certificates and
+checks detached and opaque signatures using an explicit test trust root and
+expected mailbox. It rejects a different trust root, a different mailbox,
+and altered signed content. No live mail, persistent keys, or network used.
+See [OpenSSL CMS verification](https://docs.openssl.org/3.5/man1/openssl-cms/).
+
+This is an interoperability reference, not Worker signature verification.
+In production, the trust roots and expected identity must come from an
+authorized tenant policy, not the submitted message. Runtime verifier
+integration, certificate revocation policy, and the UI trust signal remain
+open. The Worker continues to label signed-looking mail as unverified.
