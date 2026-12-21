@@ -237,6 +237,10 @@ export class SdkGrantRepository {
         ? idempotencyKey.trim()
         : null;
 
+    const contractVersion = input.contractVersion ?? 'v1.0';
+    const canonicalScopes = Array.from(new Set(input.scopes)).sort();
+    const expiresAt = input.expiresAt ?? null;
+
     if (normalizedIdempotencyKey !== null) {
       const existingRow = await this.db
         .prepare(
@@ -253,6 +257,14 @@ export class SdkGrantRepository {
 
       if (existingRow !== null) {
         const grant = mapRowToRecord(existingRow);
+        if (grant.deletedAt !== null || grant.status !== 'active' ||
+            (grant.expiresAt !== null && !(Date.parse(grant.expiresAt) > startedAtMs)) ||
+            grant.grantName !== input.grantName || grant.sdkTarget !== input.sdkTarget ||
+            grant.contractVersion !== contractVersion || grant.expiresAt !== expiresAt ||
+            JSON.stringify(grant.scopes) !== JSON.stringify(canonicalScopes) ||
+            !(await this.verifyGrantHmac(grant))) {
+          throw new SdkGrantConflictError('Idempotency key belongs to a different or inactive SDK grant.');
+        }
         const manifest = synthesizeTypedSdkManifest(
           grant.sdkTarget,
           grant.contractVersion,
@@ -270,10 +282,7 @@ export class SdkGrantRepository {
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const contractVersion = input.contractVersion ?? 'v1.0';
-    const canonicalScopes = Array.from(new Set(input.scopes)).sort();
     const scopesJson = JSON.stringify(canonicalScopes);
-    const expiresAt = input.expiresAt ?? null;
     const status: GrantStatus = 'active';
     const version = 1;
 
@@ -436,6 +445,17 @@ export class SdkGrantRepository {
       throw new SdkGrantConflictError(
         `Version conflict for grant ${id}: expected ${input.expectedVersion}, actual ${existing.version}`,
       );
+    }
+
+    if (!(await this.verifyGrantHmac(existing))) {
+      throw new SdkGrantConflictError('Stored SDK grant failed integrity verification.');
+    }
+    if (existing.status === 'revoked' || (existing.status === 'rotated' && input.status === 'active')) {
+      throw new SdkGrantConflictError('A retired SDK grant cannot be reactivated.');
+    }
+    if (existing.expiresAt !== null && !(Date.parse(existing.expiresAt) > startedAtMs) &&
+        (input.status ?? existing.status) === 'active') {
+      throw new SdkGrantConflictError('An expired SDK grant cannot be extended or reactivated.');
     }
 
     const nextStatus = input.status ?? existing.status;

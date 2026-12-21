@@ -392,3 +392,23 @@ test('soft delete hides grant from queries while preserving immutable ledger and
   assert.equal(ledgerRows[0].grant_id, createdA.grant.id);
   assert.equal(ledgerRows[1].grant_id, createdA.grant.id);
 });
+
+test('retired grants cannot be revived or returned as successful create retries', async () => {
+  const { sqlite, d1 } = createSqliteD1Bridge();
+  const repo = new SdkGrantRepository(d1, 'synthetic-lifecycle-signing-secret');
+  const input = { grantName: 'Fixture SDK', sdkTarget: 'python', scopes: ['inbox:read'] };
+  const { grant } = await repo.createGrant('tenant-a', 'actor-1', input, 'key-fixture');
+  await assert.rejects(
+    () => repo.createGrant('tenant-a', 'actor-1', { ...input, grantName: 'Different fixture' }, 'key-fixture'),
+    SdkGrantConflictError,
+  );
+  const revoked = await repo.updateGrant('tenant-a', 'actor-1', grant.id, { expectedVersion: 1, status: 'revoked' });
+  assert.equal(revoked.status, 'revoked');
+  await assert.rejects(
+    () => repo.updateGrant('tenant-a', 'actor-1', grant.id, { expectedVersion: 2, status: 'active' }),
+    SdkGrantConflictError,
+  );
+  await assert.rejects(() => repo.createGrant('tenant-a', 'actor-1', input, 'key-fixture'), SdkGrantConflictError);
+  assert.equal((await repo.getGrant('tenant-a', grant.id)).status, 'revoked');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM f16_api_key_grants').get().count, 1);
+});
