@@ -350,7 +350,7 @@ export function createProdSuiteClient(options?: ProdSuiteClientOptions) {
     ): Promise<T> {
       return request<T>(`${PROD_BATCH1_ENDPOINTS.mimeParser}/parse`, creds, {
         method: 'POST',
-        body: payload,
+        body: idempotencyKey !== undefined ? { ...payload, idempotencyKey } : payload,
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       });
     },
@@ -363,7 +363,7 @@ export function createProdSuiteClient(options?: ProdSuiteClientOptions) {
         `${PROD_BATCH1_ENDPOINTS.mimeParser}/jobs/${encodeURIComponent(id)}`,
         creds,
         {
-          method: 'PATCH',
+          method: 'PUT',
           body: payload,
         }
       );
