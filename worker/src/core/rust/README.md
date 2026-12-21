@@ -9,8 +9,8 @@ header or the legacy JSON field; supplying two different values is rejected.
 Unavailable D1 storage returns an error;
 the mounted Worker does not acknowledge an in-memory job as saved.
 
-The endpoint uses the existing bounded TypeScript MIME parser, not a Rust/WASM
-binary. Signed-looking messages are reported as unverified. It does not
+Without the optional Rust/WASM binding below, the endpoint uses the bounded
+TypeScript MIME parser. Signed-looking messages are reported as unverified. It does not
 validate certificates and is not a source of sender identity. The job summary
 includes extracted content; apply deployment retention policy before enabling.
 
@@ -33,7 +33,9 @@ HTTP service. Build the fork with `wasm-pack build --out-dir web --target web
 as `R25_F02_MIME_WASM` on the main Worker configuration and set
 `REQUIRE_R25_F02_MIME_WASM=true` to require it. A configured but unavailable
 sidecar fails closed (503). Without a binding, the existing TypeScript parser is unchanged. The sidecar
-returns bounded header and leaf metadata, including lengths and SHA-256 digests
+returns bounded header and leaf metadata. The main Worker limits the response
+to 1 MiB and applies a single 1.5-second deadline across headers and body.
+Metadata includes lengths and SHA-256 digests
 of decoded part bytes. It receives MIME only over the private binding;
 S/MIME certificate validation is not implemented by this option.
 

@@ -108,6 +108,17 @@ test('bundled Worker gates MIME parsing and persists authenticated jobs', async 
   const wasmPost = { ...post, headers: { ...headers, 'Idempotency-Key': 'wasm-integration' },
     body: JSON.stringify({ rawMime: 'From: Alice <alice@example.test>\r\nSubject: =?UTF-8?B?Q2Fmw6k=?=\r\n\r\nhello' }) };
   assert.equal((await send(parse, wasmPost, { ...env, R25_F02_MIME_WASM: brokenWasm })).status, 503);
+  let sidecarCancelled = false;
+  const oversizedWasm = { fetch: async () => new Response(new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(600_000)); },
+    cancel() { sidecarCancelled = true; },
+  })) };
+  const rejected = await send(parse, wasmPost, { ...env, R25_F02_MIME_WASM: oversizedWasm });
+  assert.equal(rejected.status, 503);
+  assert.equal(sidecarCancelled, true);
+  const afterRejection = await (await send(jobs, { headers })).json();
+  assert.deepEqual(afterRejection.jobs.map(saved => saved.subject), ['Invoice']);
+  assert.equal(afterRejection.usage.totalParsedMessages, 2);
   if (processEnv.TEST_FORK_MIME_WASM === '1') {
     const generated = await import('../../../../mail-parser-wasm/web/mail_parser_wasm.js');
     const { headerSummaryHandler } = await import('../../../../mail-parser-wasm/worker/header-summary.js');
