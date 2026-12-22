@@ -73,6 +73,16 @@ export class HybridSearchCapacityError extends Error {
   }
 }
 
+export class HybridSearchBusyError extends Error {
+  readonly code = "CHECKPOINT_RETRY_LIMIT";
+  readonly status = 503;
+
+  constructor() {
+    super("Checkpoint indexing is busy; retry with the same idempotency key.");
+    this.name = "HybridSearchBusyError";
+  }
+}
+
 export class HybridSearchConflictError extends Error {
   readonly code: string;
   readonly status: number;
@@ -363,125 +373,135 @@ export class HybridSearchAdapterRepository {
       throw new Error("vector must be a non-zero finite vector");
     }
 
-    const seqRow = await this.db
-      .prepare(
-        `SELECT COALESCE(MAX(checkpoint_seq), 0) AS max_seq
-         FROM f14_search_sync_checkpoints
-         WHERE tenant_id = ?`,
-      )
-      .bind(scopedTenantId)
-      .first<MaxSeqRow>();
-
-    const checkpointSeq = Number(seqRow?.max_seq ?? 0) + 1;
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const syncState: SyncState = "indexed";
-    const version = 1;
     const vectorJson = JSON.stringify(normalizedVector);
-
-    const auditChecksum = await computeSha256Hex(
-      buildAuditPayload({
-        tenantId: scopedTenantId,
-        indexName: input.indexName,
-        documentId: input.documentId,
-        title: input.title,
-        bodyText: input.bodyText,
-        vectorJson,
-        syncState,
-        checkpointSeq,
-        version,
-      }),
-    );
-
-    const indexHmac = await computeHmacSha256Hex(
-      this.signingSecret,
-      buildIndexHmacPayload({
-        id,
-        tenantId: scopedTenantId,
-        indexName: input.indexName,
-        documentId: input.documentId,
-        auditChecksum,
-        version,
-      }),
-    );
-
-    const insert = this.db
-      .prepare(
-        `INSERT INTO f14_search_sync_checkpoints (
-          id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
-          vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
-          version, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-        ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
-      )
-      .bind(
-        id,
-        scopedTenantId,
-        normalizedKey,
-        input.indexName,
-        input.documentId,
-        input.title,
-        input.bodyText,
-        vectorJson,
-        syncState,
-        checkpointSeq,
-        auditChecksum,
-        indexHmac,
-        version,
-        now,
-        now,
-      );
-    const latencyMs = Math.max(0, Date.now() - startedAt);
-    const [inserted] = await this.db.batch([
-      insert, this.usageStatement(scopedTenantId, id, "index", latencyMs, now, true),
-    ]);
-    if (inserted.meta.changes === 0) {
-      const existing = await this.db
+    // SQLite compares and inserts in one statement; a stale sequence never becomes a row.
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const seqRow = await this.db
         .prepare(
-          `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
-                  vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
-                  version, created_at, updated_at, deleted_at
+          `SELECT COALESCE(MAX(checkpoint_seq), 0) AS max_seq
            FROM f14_search_sync_checkpoints
-           WHERE tenant_id = ? AND idempotency_key = ?
-           LIMIT 1`,
+           WHERE tenant_id = ?`,
         )
-        .bind(scopedTenantId, normalizedKey)
-        .first<SearchSyncCheckpointRow>();
+        .bind(scopedTenantId)
+        .first<MaxSeqRow>();
 
-      if (
-        !existing || existing.deleted_at !== null || existing.version !== 1 ||
-        existing.index_name !== input.indexName || existing.document_id !== input.documentId ||
-        existing.title !== input.title || existing.body_text !== input.bodyText ||
-        existing.vector_json !== vectorJson
-      ) {
-        throw new HybridSearchConflictError(existing?.id ?? id, 1, existing?.version ?? null,
-          "Idempotency key has already been used for a different or superseded checkpoint.");
+      const checkpointSeq = Number(seqRow?.max_seq ?? 0) + 1;
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const syncState: SyncState = "indexed";
+      const version = 1;
+
+      const auditChecksum = await computeSha256Hex(
+        buildAuditPayload({
+          tenantId: scopedTenantId,
+          indexName: input.indexName,
+          documentId: input.documentId,
+          title: input.title,
+          bodyText: input.bodyText,
+          vectorJson,
+          syncState,
+          checkpointSeq,
+          version,
+        }),
+      );
+
+      const indexHmac = await computeHmacSha256Hex(
+        this.signingSecret,
+        buildIndexHmacPayload({
+          id,
+          tenantId: scopedTenantId,
+          indexName: input.indexName,
+          documentId: input.documentId,
+          auditChecksum,
+          version,
+        }),
+      );
+
+      const insert = this.db
+        .prepare(
+          `INSERT INTO f14_search_sync_checkpoints (
+            id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
+            vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
+            version, created_at, updated_at, deleted_at
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL
+          WHERE (SELECT COALESCE(MAX(checkpoint_seq), 0)
+                 FROM f14_search_sync_checkpoints WHERE tenant_id = ?) = ?
+          ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
+        )
+        .bind(
+          id,
+          scopedTenantId,
+          normalizedKey,
+          input.indexName,
+          input.documentId,
+          input.title,
+          input.bodyText,
+          vectorJson,
+          syncState,
+          checkpointSeq,
+          auditChecksum,
+          indexHmac,
+          version,
+          now,
+          now,
+          scopedTenantId,
+          checkpointSeq - 1,
+        );
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      const [inserted] = await this.db.batch([
+        insert, this.usageStatement(scopedTenantId, id, "index", latencyMs, now, true),
+      ]);
+      if (inserted.meta.changes === 0) {
+        if (normalizedKey === null) continue;
+        const existing = await this.db
+          .prepare(
+            `SELECT id, tenant_id, idempotency_key, index_name, document_id, title, body_text,
+                    vector_json, sync_state, checkpoint_seq, audit_checksum, index_hmac,
+                    version, created_at, updated_at, deleted_at
+             FROM f14_search_sync_checkpoints
+             WHERE tenant_id = ? AND idempotency_key = ?
+             LIMIT 1`,
+          )
+          .bind(scopedTenantId, normalizedKey)
+          .first<SearchSyncCheckpointRow>();
+
+        if (!existing) continue;
+        if (
+          existing.deleted_at !== null || existing.version !== 1 ||
+          existing.index_name !== input.indexName || existing.document_id !== input.documentId ||
+          existing.title !== input.title || existing.body_text !== input.bodyText ||
+          existing.vector_json !== vectorJson
+        ) {
+          throw new HybridSearchConflictError(existing.id, 1, existing.version,
+            "Idempotency key has already been used for a different or superseded checkpoint.");
+        }
+        return { record: mapCheckpointRow(existing), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
       }
-      return { record: mapCheckpointRow(existing), replayed: true, latencyMs: Math.max(0, Date.now() - startedAt) };
-    }
 
-    return {
-      record: {
-        id,
-        tenantId: scopedTenantId,
-        idempotencyKey: normalizedKey,
-        indexName: input.indexName,
-        documentId: input.documentId,
-        title: input.title,
-        bodyText: input.bodyText,
-        vector: normalizedVector,
-        syncState,
-        checkpointSeq,
-        auditChecksum,
-        indexHmac,
-        version,
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null,
-      },
-      replayed: false,
-      latencyMs,
-    };
+      return {
+        record: {
+          id,
+          tenantId: scopedTenantId,
+          idempotencyKey: normalizedKey,
+          indexName: input.indexName,
+          documentId: input.documentId,
+          title: input.title,
+          bodyText: input.bodyText,
+          vector: normalizedVector,
+          syncState,
+          checkpointSeq,
+          auditChecksum,
+          indexHmac,
+          version,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+        },
+        replayed: false,
+        latencyMs,
+      };
+    }
+    throw new HybridSearchBusyError();
   }
 
   async listCheckpoints(

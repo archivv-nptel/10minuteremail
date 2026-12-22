@@ -479,3 +479,24 @@ test("checkpoint writes and usage roll back together, and concurrent creates rep
   await repo.deleteCheckpoint("tenant", "fixture", results[0].record.id);
   await assert.rejects(() => repo.indexDocument("tenant", "fixture", another, "same"), HybridSearchConflictError);
 });
+
+test("concurrent distinct writes allocate separate monotonic sequences per tenant", async () => {
+  const db = createSqliteD1Database();
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
+  const jobs = Array.from({ length: 6 }, (_, n) => repo.indexDocument("ordered", "fixture", {
+    indexName: "demo", documentId: "same", title: "revision " + n, bodyText: "common",
+    vector: [1, 0, 0, 0],
+  }, "revision-" + n));
+  const results = await Promise.all(jobs);
+  assert.deepEqual(results.map((result) => result.record.checkpointSeq).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6]);
+  const latest = results.find((result) => result.record.checkpointSeq === 6).record;
+  assert.equal(await verifyCheckpointIntegrity(latest, TEST_SECRET), true);
+  assert.equal((await repo.hybridSearch("ordered", { queryText: "common", topK: 10, rrfK: 60 })).results[0].id, latest.id);
+  assert.equal((await repo.listUsageLedger("ordered")).filter((entry) => entry.action === "index").length, 6);
+  const differentTenant = await repo.indexDocument("other", "fixture", {
+    indexName: "demo", documentId: "same", title: "Independent", bodyText: "common",
+    vector: [1, 0, 0, 0],
+  }, "revision-0");
+  assert.equal(differentTenant.record.checkpointSeq, 1);
+});

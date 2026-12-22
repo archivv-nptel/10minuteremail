@@ -166,6 +166,7 @@ export const F14_SCHEMA_STATEMENTS: readonly string[] = [
   F14_SEARCH_USAGE_LEDGER_DDL,
   "CREATE UNIQUE INDEX IF NOT EXISTS idx_f14_checkpoints_tenant_idem ON f14_search_sync_checkpoints (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL;",
   "CREATE INDEX IF NOT EXISTS idx_f14_checkpoints_tenant_active ON f14_search_sync_checkpoints (tenant_id, deleted_at, checkpoint_seq DESC);",
+  "CREATE INDEX IF NOT EXISTS idx_f14_search_tenant_seq ON f14_search_sync_checkpoints (tenant_id, checkpoint_seq DESC);",
   "CREATE INDEX IF NOT EXISTS idx_f14_search_document_latest ON f14_search_sync_checkpoints (tenant_id, index_name, document_id, checkpoint_seq DESC, created_at DESC, id DESC);",
   "CREATE INDEX IF NOT EXISTS idx_f14_usage_ledger_tenant ON f14_search_usage_ledger (tenant_id, created_at DESC);",
 ] as const;
