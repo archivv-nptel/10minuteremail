@@ -1,4 +1,3 @@
-import { LOCAL_SEARCH_ROUTE, serveLocalHybridSearch } from './search/meili/local_hybrid_search_http';
 import { Context, Hono } from 'hono'
 import { cors } from 'hono/cors';
 import { Jwt } from 'hono/utils/jwt'
@@ -17,6 +16,7 @@ import i18n from './i18n';
 import { ErrorCode } from './error_codes';
 import { email } from './email';
 import { scheduled } from './scheduled';
+import { LOCAL_SEARCH_ROUTE, serveLocalHybridSearch } from './search/meili/local_hybrid_search_http';
 import { getPasswords, getBooleanValue, getDomains, checkIsAdmin, getEnvStringList } from './utils';
 import { checkAccessControl } from './ip_blacklist';
 
@@ -118,6 +118,9 @@ app.use('/*', async (c, next) => {
 	await next()
 });
 
+// Opt-in local search has its own verified tenant principal, not a mailbox token.
+app.post(LOCAL_SEARCH_ROUTE, (c) => serveLocalHybridSearch(c.req.raw, c.env));
+
 const checkUserPayload = async (
 	c: Context<HonoCustomType>
 ): Promise<void> => {
@@ -158,9 +161,6 @@ const checkoutUserRolePayload = async (
 		console.error(e);
 	}
 }
-
-// Opt-in local search has its own verified tenant principal, not a mailbox token.
-app.post(LOCAL_SEARCH_ROUTE, (c) => serveLocalHybridSearch(c.req.raw, c.env));
 
 // api auth
 app.use('/api/*', async (c, next) => {
