@@ -6,6 +6,17 @@ export function createSqliteD1Database() {
     exec(sql) {
       sqlite.exec(sql);
     },
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => statement.runSync());
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
     prepare(sql) {
       return {
         _params: [],
@@ -22,10 +33,11 @@ export function createSqliteD1Database() {
           const rows = sqlite.prepare(sql).all(...this._params);
           return { results: rows, success: true, meta: { changes: 0 } };
         },
-        async run() {
+        runSync() {
           const info = sqlite.prepare(sql).run(...this._params);
           return { success: true, meta: { changes: Number(info.changes ?? 0) } };
         },
+        async run() { return this.runSync(); },
       };
     },
   };
