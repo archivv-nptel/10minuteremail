@@ -52,6 +52,9 @@ type Bindings = {
     ADMIN_PASSWORDS: string | string[] | undefined
     ADMIN_API_IP_WHITELIST: string | string[] | undefined
     DISABLE_ADMIN_PASSWORD_CHECK: string | boolean | undefined
+    PROD_AUTH_SIGNING_SECRET?: string
+    R25_F14_LOCAL_SEARCH?: string
+    R25_F14_SEARCH_SIGNING_SECRET?: string
     JWT_SECRET: string
     BLACK_LIST: string | undefined
     ENABLE_AUTO_REPLY: string | boolean | undefined

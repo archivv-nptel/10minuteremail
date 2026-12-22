@@ -1,3 +1,4 @@
+import { LOCAL_SEARCH_ROUTE, serveLocalHybridSearch } from './search/meili/local_hybrid_search_http';
 import { Context, Hono } from 'hono'
 import { cors } from 'hono/cors';
 import { Jwt } from 'hono/utils/jwt'
@@ -157,6 +158,9 @@ const checkoutUserRolePayload = async (
 		console.error(e);
 	}
 }
+
+// Opt-in local search has its own verified tenant principal, not a mailbox token.
+app.post(LOCAL_SEARCH_ROUTE, (c) => serveLocalHybridSearch(c.req.raw, c.env));
 
 // api auth
 app.use('/api/*', async (c, next) => {
