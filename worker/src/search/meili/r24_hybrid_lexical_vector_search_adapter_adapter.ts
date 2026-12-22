@@ -1,5 +1,6 @@
 import {
   F14_SCHEMA_STATEMENTS,
+  MAX_BODY_TEXT_BYTES,
   F14_SEARCH_SYNC_CHECKPOINTS_DDL,
   F14_SEARCH_USAGE_LEDGER_DDL,
   SYNC_STATES,
@@ -62,6 +63,17 @@ export type {
   ValidationResult,
   ValidationSuccess,
 };
+
+export class HybridSearchInputError extends Error {
+  readonly status = 400;
+
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "HybridSearchInputError";
+    this.code = code;
+  }
+}
 
 export class HybridSearchCapacityError extends Error {
   readonly code = "LOCAL_CORPUS_LIMIT";
@@ -359,6 +371,9 @@ export class HybridSearchAdapterRepository {
     input: IndexDocumentInput,
     idempotencyKey?: string,
   ): Promise<IndexDocumentResult> {
+    const validated = validateIndexDocumentInput(input);
+    if (!validated.ok) throw new HybridSearchInputError(validated.code, validated.message);
+    input = { ...validated.value, vector: input.vector };
     const startedAt = Date.now();
     const scopedTenantId = assertNonEmptyId(tenantId, "tenantId");
     assertNonEmptyId(actorId, "actorId");
@@ -557,6 +572,9 @@ export class HybridSearchAdapterRepository {
     id: string,
     input: UpdateCheckpointInput,
   ): Promise<SearchSyncCheckpointRecord> {
+    const validated = validateUpdateCheckpointInput(input);
+    if (!validated.ok) throw new HybridSearchInputError(validated.code, validated.message);
+    input = validated.value;
     const startedAt = Date.now();
     const scopedTenantId = assertNonEmptyId(tenantId, "tenantId");
     assertNonEmptyId(actorId, "actorId");
@@ -697,6 +715,9 @@ export class HybridSearchAdapterRepository {
     tenantId: string,
     input: HybridSearchInput,
   ): Promise<HybridSearchResult> {
+    const validated = validateHybridSearchInput(input);
+    if (!validated.ok) throw new HybridSearchInputError(validated.code, validated.message);
+    input = { ...validated.value, queryVector: input.queryVector };
     const startedAt = Date.now();
     const scopedTenantId = assertNonEmptyId(tenantId, "tenantId");
 
@@ -715,7 +736,7 @@ export class HybridSearchAdapterRepository {
     const result = await this.db.prepare(
       `SELECT id, index_name, document_id,
               CASE WHEN length(CAST(title AS BLOB)) <= 2048 THEN title END AS title,
-              CASE WHEN length(CAST(body_text AS BLOB)) <= 131072 THEN body_text END AS body_text,
+              CASE WHEN length(CAST(body_text AS BLOB)) <= ${MAX_BODY_TEXT_BYTES} THEN body_text END AS body_text,
               CASE WHEN length(CAST(vector_json AS BLOB)) <= 4096 THEN vector_json END AS vector_json
        FROM f14_search_sync_checkpoints AS current_checkpoint
        WHERE tenant_id = ?${indexFilter} AND deleted_at IS NULL

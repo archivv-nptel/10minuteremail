@@ -500,3 +500,19 @@ test("concurrent distinct writes allocate separate monotonic sequences per tenan
   }, "revision-0");
   assert.equal(differentTenant.record.checkpointSeq, 1);
 });
+
+test("repository enforces search and storage input budgets before SQLite changes", async () => {
+  const db = createSqliteD1Database();
+  const repo = new HybridSearchAdapterRepository(db, TEST_SECRET);
+  await repo.ensureSchema();
+  const base = { documentId: "d1", indexName: "kb", title: "Fixture", bodyText: "Text", vector: [1, 0, 0, 0] };
+  const { record } = await repo.indexDocument("tenant", "fixture", base);
+  const oversize = "界".repeat(44000);
+  await assert.rejects(() => repo.indexDocument("tenant", "fixture", { ...base, documentId: "d2", bodyText: oversize }), { code: "INVALID_BODY_TEXT" });
+  await assert.rejects(() => repo.updateCheckpoint("tenant", "fixture", record.id, { expectedVersion: 1, bodyText: oversize }), { code: "INVALID_BODY_TEXT" });
+  await assert.rejects(() => repo.hybridSearch("tenant", { queryText: "x".repeat(2049), topK: 10, rrfK: 60 }), { code: "INVALID_QUERY_TEXT" });
+  await assert.rejects(() => repo.hybridSearch("tenant", { queryText: "Fixture", queryVector: [0, 0, 0, 0], topK: 10, rrfK: 60 }), { code: "ZERO_NORM_VECTOR" });
+  assert.deepEqual(await repo.listCheckpoints("tenant"), [record]);
+  assert.equal((await repo.listUsageLedger("tenant")).length, 1);
+  assert.equal((await repo.hybridSearch("tenant", { queryText: "Fixture", topK: 10, rrfK: 60 })).results[0].id, record.id);
+});

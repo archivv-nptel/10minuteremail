@@ -174,6 +174,8 @@ export const F14_SCHEMA_STATEMENTS: readonly string[] = [
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MIN_VECTOR_DIM = 4;
 const MAX_VECTOR_DIM = 64;
+export const MAX_BODY_TEXT_BYTES = 131_072;
+const bodyEncoder = new TextEncoder();
 const DEFAULT_TOP_K = 10;
 const MAX_TOP_K = 50;
 const DEFAULT_RRF_K = 60;
@@ -329,6 +331,9 @@ export function validateIndexDocumentInput(
   if (bodyText.length > 65536) {
     return fail("INVALID_BODY_TEXT", "bodyText exceeds 65536 characters");
   }
+  if (bodyEncoder.encode(bodyText).byteLength > MAX_BODY_TEXT_BYTES) {
+    return fail("INVALID_BODY_TEXT", "bodyText exceeds 128 KiB of UTF-8 text");
+  }
 
   const vectorCheck = validateVectorArray(raw.vector, "vector");
   if (!vectorCheck.ok) {
@@ -403,6 +408,9 @@ export function validateUpdateCheckpointInput(
     const trimmedBody = raw.bodyText.trim();
     if (trimmedBody.length > 65536) {
       return fail("INVALID_BODY_TEXT", "bodyText exceeds 65536 characters");
+    }
+    if (bodyEncoder.encode(trimmedBody).byteLength > MAX_BODY_TEXT_BYTES) {
+      return fail("INVALID_BODY_TEXT", "bodyText exceeds 128 KiB of UTF-8 text");
     }
     result.bodyText = trimmedBody;
     hasField = true;
