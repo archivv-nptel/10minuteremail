@@ -132,6 +132,9 @@ CREATE TABLE IF NOT EXISTS f13_cloudevents_outbox (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_f13_cloudevents_outbox_tenant_idem
   ON f13_cloudevents_outbox (tenant_id, idempotency_key)
   WHERE idempotency_key IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_f13_outbox_status_sample
+  ON f13_cloudevents_outbox (tenant_id, updated_at DESC, id DESC)
+  WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_f13_cloudevents_outbox_poll
   ON f13_cloudevents_outbox (tenant_id, delivery_state, next_attempt_at)
   WHERE deleted_at IS NULL;
