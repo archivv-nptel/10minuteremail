@@ -1,3 +1,4 @@
+import { LOCAL_OUTBOX_STATUS_ROUTE, serveLocalOutboxStatus } from './integrations/n8n/local_outbox_status_http';
 import { Context, Hono } from 'hono'
 import { cors } from 'hono/cors';
 import { Jwt } from 'hono/utils/jwt'
@@ -157,6 +158,9 @@ const checkoutUserRolePayload = async (
 		console.error(e);
 	}
 }
+
+// This opt-in route exposes status counts only, with its own tenant authentication.
+app.get(LOCAL_OUTBOX_STATUS_ROUTE, serveLocalOutboxStatus);
 
 // api auth
 app.use('/api/*', async (c, next) => {
